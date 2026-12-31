@@ -171,7 +171,7 @@ def test_row_sparse_duplicates_and_resume():
     assert torch.equal(before[untouched], table.weight[untouched])
     state = opt.state[table.weight]
     assert state["m"].dtype == torch.int8
-    assert state["scale"].dtype == torch.float16
+    assert state["scale"].dtype == torch.bfloat16
     assert state["v"].dtype == torch.float32 and state["v"].numel() == len(table.weight)
     torch.testing.assert_close(state["v"][2], 4 * state["v"][4])
     restored = copy.deepcopy(table)
@@ -187,6 +187,35 @@ def test_row_sparse_duplicates_and_resume():
         torch.testing.assert_close(
             copied.state[restored.weight][name], value, atol=0, rtol=0
         )
+
+
+def test_row_adam_retains_tiny_momentum():
+    p = nn.Parameter(torch.zeros(1, 4, dtype=torch.bfloat16))
+    opt = RowAdamINT8Sparse([p])
+    p.grad = torch.full_like(p, 1e-7)
+    opt.step()
+    state = opt.state[p]
+    first = state["scale"][0].item()
+    assert first > 0
+    before = p.detach().clone()
+    p.grad.zero_()
+    opt.step(touched={p: torch.tensor([0])})
+    assert state["scale"][0].item() == pytest.approx(0.9 * first, rel=0.005, abs=0)
+    assert (state["m"][0] > 0).all() and (p < before).all()
+
+
+def test_row_adam_resume_fp16_scales():
+    p = nn.Parameter(torch.zeros(1, 4, dtype=torch.bfloat16))
+    opt = RowAdamINT8Sparse([p])
+    p.grad = torch.ones_like(p)
+    opt.step()
+    saved = opt.state_dict()
+    saved["state"][0]["scale"] = torch.tensor([[0.125]], dtype=torch.float16)
+    restored = RowAdamINT8Sparse([p])
+    restored.load_state_dict(saved)
+    scale = restored.state[p]["scale"]
+    assert scale.dtype == torch.bfloat16 and scale.item() == 0.125
+    restored.step()
 
 
 def test_row_adam_vs_fp32_adamw():
@@ -276,6 +305,46 @@ def test_distill_masked_logits():
     assert torch.isfinite(kd) and kd > 0
     kd.backward()
     assert torch.isfinite(student.grad).all() and student.grad[0, 1] == 0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_teacher_only_enables_untiled_expert_dispatch(fail):
+    class Experts(nn.Sequential):
+        def _tiled(self):
+            pytest.fail("teacher used padded dispatch")
+
+        def forward(self, x):
+            if not self.training:
+                self._tiled()
+            return super().forward(x)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gradient_checkpointing = True
+            self.experts = Experts(nn.BatchNorm1d(4), nn.Dropout())
+
+        def forward(self, x):
+            assert not self.training and not self.gradient_checkpointing
+            assert all(not m.training for m in self.experts)
+            y = self.experts(x)
+            if fail:
+                raise RuntimeError("forward failed")
+            return y
+
+    model = Model()
+    model.experts[1].eval()
+    modes = [m.training for m in model.modules()]
+    schedule = WSDSCooldownSoupAndEMA()
+    schedule.update(model, 0.8)
+    x = torch.ones(1, 4)
+    if fail:
+        with pytest.raises(RuntimeError, match="forward failed"):
+            schedule.teacher(model, x)
+    else:
+        torch.testing.assert_close(schedule.teacher(model, x), x)
+    assert model.gradient_checkpointing
+    assert [m.training for m in model.modules()] == modes
 
 
 def test_cooldown_teacher_stats_and_soup():

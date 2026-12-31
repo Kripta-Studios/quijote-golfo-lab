@@ -40,9 +40,9 @@ The CPU comparison used seed 101, zero-initialized 128 × 64 weights, 100 update
 
 | BF16 RowAdam with INT8 first moment | Relative L2 | Cosine |
 |---|---:|---:|
-| Equal absolute gradients vs FP32 AdamW | 0.0199900 | 0.9998014 |
-| Gaussian gradients vs FP32 AdamW | 0.1637264 | 0.9867683 |
-| Gaussian gradients vs FP32 row variance | 0.0202617 | 0.9997958 |
+| Equal absolute gradients vs FP32 AdamW | 0.0201854 | 0.9997972 |
+| Gaussian gradients vs FP32 AdamW | 0.1637911 | 0.9867591 |
+| Gaussian gradients vs FP32 row variance | 0.0204818 | 0.9997914 |
 
 The shared row variance explains most of the difference from coordinate AdamW. Storage for the weight and persistent row state is 3 + 10/d bytes per parameter at width d. This includes the per-row clock and excludes gradients and temporary tensors.
 
@@ -50,7 +50,13 @@ A CPU integration check loaded the sibling Session 3 `QuijoteXConfig.tiny_smoke(
 
 With the sibling Phase 0 code, the DFA accepted 4,000 of 4,000 sampled train targets. The optional high-register reference built 20 shards and a full index with 96,587,568 indexed symbols. Two-row CPU probes at offsets 0, 24,999, 499,999 and 525,000 returned finite losses. Block zero backed off to uniform, with mean NLL 9.70406. Epoch one reads only earlier blocks. Later epochs subtract the current block. The reference uses order eight. The DFA remains opt-in pending the separate full-corpus rejection check.
 
-## CUDA verification
+### Council audit follow-up
+
+The table above uses BF16 row scales. A gradient of 1e-7 retained momentum on a second touched step with zero gradient. Resume converts older FP16 scales to BF16. Previously lost momentum cannot be recovered.
+
+On CPU, Session 3's tiny Quijote-X (`0db630d`, seed 101, 16,384-token vocabulary) used 20,319,744 counted FLOPs for a 12-token EMA teacher pass versus 24,859,392 with padded dispatch. The maximum absolute logit difference was 1.79e-7. The exported 982-tensor checkpoint reloaded with `dtype="auto"` and produced finite logits. Parameters loaded in BF16, `bias_bal` stayed FP32 and AutoTokenizer loaded the official tokenizer. The tests also check that the live training weights and config survive export and that RunPod cleanup preserves the original error when the pod ID is missing.
+
+## CUDA verification before the council fixes
 
 The full-context run used the tiny Tri-Sparse Transformer, all 16,384 vocabulary entries, the official 1,000-token context, seed 101, and real alignment metadata. The RTX 5070 Ti Laptop GPU completed 500 steps and 22,828,000 targets with **zero skips and zero non-finite updates**. Mean total loss fell from **10.89818** over the first 50 steps to **6.11886** over the last 50. These means include the scheduled auxiliary losses. Weighted NTP with its regularizers was 7.45368 at step 100 and 6.73691 at step 500. Peak PyTorch allocation was 4,451,901,952 bytes. The smoke used eight-row microbatches and CBS batches of 24, 48 and 64, shortened at phase and checkpoint boundaries. The trainer acquired and released the shared GPU lock.
 
@@ -88,7 +94,7 @@ The evaluation runner covers all five checkpoints. Its dry run and simulated sub
 
 ## Engineering checks
 
-The implementation commit is `d0aed07`. Git verified its SSH signature. All 91 CPU and offline checks passed. Ruff passed lint and formatting. The configured cross-vendor review model was unavailable.
+The original implementation commit is `d0aed07`. Git verified its SSH signature. After the council fixes all 98 CPU and offline checks passed. Ruff passed lint and formatting. The configured cross-vendor review model was unavailable.
 
 | Applied pstack principle | Concrete decision |
 |---|---|

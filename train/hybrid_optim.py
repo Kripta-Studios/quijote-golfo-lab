@@ -294,6 +294,12 @@ class RowAdamINT8Sparse(_MixedOptimizer):
             params, {"lr": lr, "weight_decay": weight_decay, "chorus": chorus, "u": 0.0}
         )
 
+    def load_state_dict(self, state_dict: dict) -> None:
+        super().load_state_dict(state_dict)
+        for state in self.state.values():
+            if "scale" in state:
+                state["scale"] = state["scale"].bfloat16()
+
     @torch.no_grad()
     def step(
         self, u: float | None = None, *, touched: dict[Tensor, Tensor] | None = None
@@ -324,7 +330,7 @@ class RowAdamINT8Sparse(_MixedOptimizer):
                     shape = (len(table), 1)
                     s.update(
                         m=torch.zeros_like(table, dtype=torch.int8),
-                        scale=p.new_zeros(shape, dtype=torch.float16),
+                        scale=p.new_zeros(shape, dtype=torch.bfloat16),
                         v=p.new_zeros(shape, dtype=torch.float32),
                         t=p.new_zeros(shape, dtype=torch.int32),
                     )
@@ -354,7 +360,7 @@ class RowAdamINT8Sparse(_MixedOptimizer):
                     values = _sr_bf16(values)
                 table.index_copy_(0, rows, values.to(p.dtype))
                 s["m"].index_copy_(0, rows, quantized)
-                s["scale"].index_copy_(0, rows, scale.half())
+                s["scale"].index_copy_(0, rows, scale.bfloat16())
                 s["v"].index_copy_(0, rows, v)
                 s["t"].index_copy_(0, rows, t)
 
@@ -573,11 +579,20 @@ class WSDSCooldownSoupAndEMA:
     @torch.no_grad()
     def teacher(self, model: nn.Module, *args: Any, **kwargs: Any) -> Any:
         modes = {module: module.training for module in model.modules()}
+        checkpointing = getattr(model, "gradient_checkpointing", None)
         state = {k: self.ema[k].to(v) for k, v in _floating_state(model).items()}
         try:
+            if checkpointing is not None:
+                model.gradient_checkpointing = False
             model.eval()
+            for module in modes:
+                if hasattr(module, "_tiled"):
+                    # Avoid 64-row padding without enabling dropout or BN in children.
+                    module.training = True
             return torch.func.functional_call(model, state, args, kwargs)
         finally:
+            if checkpointing is not None:
+                model.gradient_checkpointing = checkpointing
             for module, training in modes.items():
                 module.training = training
 

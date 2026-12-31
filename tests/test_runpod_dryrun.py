@@ -1,6 +1,11 @@
+import os
+import subprocess
+
 import pytest
 
 from infra import runpod_launch as rp
+
+BASH = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "/bin/bash"
 
 
 def test_catalog_intersection():
@@ -73,16 +78,26 @@ def test_query_is_read_only(authorized, monkeypatch):
     assert data["balance_usd"] == (10 if authorized else None)
 
 
+def test_missing_pod_id_preserves_original_error(tmp_path):
+    script = "unset RUNPOD_POD_ID\n" + rp.plan("mini")
+    result = subprocess.run(
+        [BASH, "--noprofile", "--norc", "-c", script],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert result.stderr.count("RUNPOD_POD_ID") == 1
+    assert "Pod removal failed" not in result.stderr
+
+
 @pytest.mark.parametrize(
     ("training", "upload", "expected"), [(0, 0, 0), (124, 0, 124), (0, 1, 1)]
 )
 def test_exit_trap_terminates_even_if_upload_fails(
     tmp_path, training, upload, expected
 ):
-    import os
-    import subprocess
-
-    shell = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "/bin/bash"
     # All external effects go through a shell function, including timeout.
     stubs = f"""
 export RUNPOD_POD_ID=fake HF_TOKEN=test HF_REPO=test
@@ -101,7 +116,7 @@ function timeout() {{
 """
     script = rp.plan("mini").replace("/workspace/checkpoints", "./checkpoints")
     result = subprocess.run(
-        [shell, "--noprofile", "--norc", "-c", stubs + script],
+        [BASH, "--noprofile", "--norc", "-c", stubs + script],
         cwd=tmp_path,
         check=False,
     )

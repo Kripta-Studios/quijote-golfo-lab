@@ -21,9 +21,71 @@ from train.train_quijote import (
     SpikeGuard,
     Trainer,
     byte_lengths,
+    export,
     gpu_lock,
     plan_steps,
 )
+
+
+def test_hf_export_round_trip(tmp_path):
+    from safetensors.torch import load_file
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    class TinyLM(GPT2LMHeadModel):
+        def __init__(self, config):
+            super().__init__(config)
+            self.transformer.register_buffer(
+                "bias_bal", torch.tensor([0.123456], dtype=torch.float32)
+            )
+            self.register_buffer("indices", torch.arange(3))
+            self.register_buffer("enabled", torch.tensor(True))
+
+    config = GPT2Config(vocab_size=16, n_layer=1, n_head=1, n_embd=8, n_positions=8)
+    model = TinyLM(config)
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    original_config = config.to_dict()
+    tokenizer = tmp_path / "source.json"
+    tokenizer.write_bytes(b'{"version":"1.0"}')
+    path = tmp_path / "ck_010"
+    export(model, path, tokenizer)
+    assert model.config is config and config.to_dict() == original_config
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+    assert (path / "tokenizer.json").read_bytes() == tokenizer.read_bytes()
+    assert json.loads((path / "tokenizer_config.json").read_text()) == {
+        "tokenizer_class": "PreTrainedTokenizerFast",
+        "bos_token": "<bos>",
+        "eos_token": "<eos>",
+        "clean_up_tokenization_spaces": False,
+    }
+    assert json.loads((path / "config.json").read_text())["dtype"] == "bfloat16"
+    saved = load_file(path / "model.safetensors")
+    assert saved.keys() == before.keys() - {"lm_head.weight"}  # tied embedding
+    for name, value in saved.items():
+        expected = before[name]
+        if expected.is_floating_point() and name != "transformer.bias_bal":
+            expected = expected.bfloat16()
+        torch.testing.assert_close(value, expected, rtol=0, atol=0)
+    loaded = TinyLM.from_pretrained(path, dtype="auto")
+    assert all(p.dtype == torch.bfloat16 for p in loaded.parameters())
+    torch.testing.assert_close(
+        loaded.transformer.bias_bal, before["transformer.bias_bal"]
+    )
+    assert loaded.lm_head.weight is loaded.transformer.wte.weight
+
+
+def test_export_restores_config_on_failure(tmp_path):
+    class BrokenModel(nn.Linear):
+        def save_pretrained(self, path, **kwargs):
+            assert self.config.dtype == torch.bfloat16
+            assert self.weight.dtype == torch.float32
+            raise OSError("save failed")
+
+    model = BrokenModel(4, 2)
+    model.config = config = SimpleNamespace(dtype=torch.float32)
+    with pytest.raises(OSError, match="save failed"):
+        export(model, tmp_path)
+    assert model.config is config and config.dtype == torch.float32
 
 
 def test_cuts_and_teacher():
@@ -199,6 +261,8 @@ def test_train_wrap_resume(tmp_path):
     ids = np.random.default_rng(42).integers(1, 96, size=(rows, 1001))
     pq.write_table(pa.table({"tokens": ids.tolist()}), shard)
     data = ParquetRows(shard)
+    tokenizer = tmp_path / "source.json"
+    tokenizer.write_bytes(b'{"version":"1.0"}')
     metadata = Alignment.from_segments(
         np.arange(rows + 1),
         np.full(rows, 1001),
@@ -225,6 +289,7 @@ def test_train_wrap_resume(tmp_path):
             torch.ones(96),
             cfg,
             tmp_path / name,
+            tokenizer=tokenizer,
         )
 
     failed = create("nan-gradient")
@@ -244,6 +309,7 @@ def test_train_wrap_resume(tmp_path):
     assert result["nonfinite"] == 0
     assert set(full.opts) == {"soap", "muon", "ademamix", "router", "rowadam"}
     assert len(list((tmp_path / "full").glob("ck_*/model.safetensors"))) == 5
+    assert len(list((tmp_path / "full").glob("ck_*/tokenizer.json"))) == 5
     split = create("split")
     split.run(6)
     with split.log.open("a") as log:

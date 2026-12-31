@@ -6,10 +6,12 @@ import argparse
 import json
 import math
 import os
+import shutil
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -269,14 +271,56 @@ class Objectives(nn.Module):
         self.cpl = CPLInfoNCEWeakSIGRegLoss(dim)
 
 
-def export(model: nn.Module, path: Path) -> None:
+def _export_state(model: nn.Module) -> dict[str, Tensor]:
+    # Convert tied parameters once so safetensors can recognize shared storage.
+    converted: dict[Tensor, Tensor] = {}
+    state = {}
+    for name, value in model.state_dict(keep_vars=True).items():
+        if value not in converted:
+            dtype = value.dtype
+            if value.is_floating_point():
+                balance = name.rsplit(".", 1)[-1] == "bias_bal"
+                dtype = torch.float32 if balance else torch.bfloat16
+            converted[value] = value.detach().to(device="cpu", dtype=dtype)
+        state[name] = converted[value]
+    return state
+
+
+def export(model: nn.Module, path: Path, tokenizer: Path | None = None) -> None:
     if hasattr(model, "save_pretrained"):
-        model.save_pretrained(path, safe_serialization=True)
+        export_sd = _export_state(model)
+        original = model.config
+        try:
+            model.config = deepcopy(original)
+            model.config.dtype = torch.bfloat16
+            model.save_pretrained(
+                path,
+                state_dict=export_sd,
+                safe_serialization=True,
+                max_shard_size="4GB",
+            )
+            # Transformers 4.57 infers dtype from live parameters even with state_dict.
+            if model.config.dtype != torch.bfloat16:
+                model.config.dtype = torch.bfloat16
+                model.config.to_json_file(path / "config.json")
+        finally:
+            model.config = original
     else:
         from safetensors.torch import save_model
 
         path.mkdir(exist_ok=True)
         save_model(model, str(path / "model.safetensors"))
+    if tokenizer is not None:
+        shutil.copyfile(tokenizer, path / "tokenizer.json")
+        tokenizer_config = {
+            "tokenizer_class": "PreTrainedTokenizerFast",
+            "bos_token": "<bos>",
+            "eos_token": "<eos>",
+            "clean_up_tokenization_spaces": False,
+        }
+        (path / "tokenizer_config.json").write_text(
+            json.dumps(tokenizer_config, indent=2), encoding="utf-8"
+        )
 
 
 def _balance(snis: Tensor, u: float, selected: dict[nn.Module, list[Tensor]]) -> None:
@@ -346,6 +390,7 @@ class Trainer:
         config: Config,
         output: Path,
         *,
+        tokenizer: Path | None = None,
         canonical: Callable[[Tensor], Tensor] | None = None,
         reference: Callable[[int, Tensor, Tensor], Tensor] | None = None,
     ):
@@ -361,6 +406,7 @@ class Trainer:
         self.stream = stream
         self.alignment = alignment
         self.output = output
+        self.tokenizer = tokenizer
         output.mkdir(parents=True, exist_ok=True)
         self.sizes = sizes.to(self.device)
         self.canonical = canonical
@@ -655,7 +701,7 @@ class Trainer:
                 if step.cut == 100:
                     self.schedule.apply_soup(self.net.model)
                 path = self.output / f"ck_{step.cut:03d}"
-                export(self.net.model, path)
+                export(self.net.model, path, self.tokenizer)
                 (path / "training.json").write_text(json.dumps(summary, indent=2))
                 self.save()
             elif self.index == stop_after:
@@ -766,6 +812,7 @@ def main(argv: list[str] | None = None) -> None:
             sizes,
             cfg,
             args.output,
+            tokenizer=args.tokenizer,
             canonical=canonical,
             reference=reference,
         )

@@ -78,12 +78,15 @@ cleanup() {{
   if [[ -d "$out" && -n "${{HF_REPO:-}}" ]]; then
     timeout -k 30s 20m hf upload "$HF_REPO" "$out" . --exclude '*.pt' '*.tmp' || status=1
   fi
-  for delay in 1 5 15; do
-    timeout -k 5s 45s runpodctl remove pod "$RUNPOD_POD_ID" && exit "$status"
-    sleep "$delay"
-  done
-  echo 'Pod removal failed' >&2
-  exit 1
+  if [[ -n "${{RUNPOD_POD_ID:-}}" ]]; then
+    for delay in 1 5 15; do
+      timeout -k 5s 45s runpodctl remove pod "$RUNPOD_POD_ID" && exit "$status"
+      sleep "$delay"
+    done
+    echo 'Pod removal failed' >&2
+    exit 1
+  fi
+  exit "$status"
 }}
 trap cleanup EXIT
 trap 'exit 143' TERM
