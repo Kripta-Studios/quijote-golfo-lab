@@ -6,6 +6,7 @@ import os
 import platform
 import shutil
 import subprocess
+import tempfile
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,12 +15,27 @@ _EMBEDDED: dict[str, bytes] = {}
 
 
 @cache
-def library(name: str) -> ctypes.CDLL:
+def library(name: str) -> ctypes.CDLL | None:
+    root = Path(__file__).parent / "native"
+    try:
+        compiler = shutil.which("g++")
+        if not compiler:
+            raise FileNotFoundError("Building indexes requires GCC with OpenMP")
+        try:
+            return _compile(name, compiler, root / "__pycache__")
+        except OSError:
+            return _compile(
+                name, compiler, Path(tempfile.gettempdir()) / "phase0_native"
+            )
+    except (OSError, subprocess.CalledProcessError):
+        if name in {"fm_query", "morph"}:
+            return None
+        raise
+
+
+def _compile(name: str, compiler: str, directory: Path) -> ctypes.CDLL:
     root = Path(__file__).parent / "native"
     source = root / f"{name}.cpp"
-    compiler = shutil.which("g++")
-    if not compiler:
-        raise RuntimeError("Building the CPU index kernels requires GCC with OpenMP")
     win = os.name == "nt"
     flags = ["-O3", "-march=native", "-fopenmp", "-fPIC", "-DLIBSAIS_OPENMP"]
     key = hashlib.sha256(str((platform.processor(), compiler, flags)).encode())
@@ -29,7 +45,6 @@ def library(name: str) -> ctypes.CDLL:
     if name == "fm":
         key.update(sais.read_bytes())
         key.update(sais.with_suffix(".h").read_bytes())
-    directory = root / "__pycache__"
     directory.mkdir(exist_ok=True, parents=True)
     target = directory / (f"{name}-{key.hexdigest()[:16]}" + (".dll" if win else ".so"))
     if not target.exists():

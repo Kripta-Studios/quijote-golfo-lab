@@ -42,7 +42,7 @@ def _score_batch(
         target[i, len(x) - len(y) : len(x)] = torch.tensor(y)
     indices = target.to(ids.device).unsqueeze(-1)
     raw = logits.log_softmax(dim=-1).gather(-1, indices)
-    masked = dfa.apply_mask(logits, ids).log_softmax(dim=-1).gather(-1, indices)
+    masked = dfa.apply_mask(logits, ids).gather(-1, indices)
     # The last window reuses context. Only its final len(y) positions count.
     return (
         torch.stack(

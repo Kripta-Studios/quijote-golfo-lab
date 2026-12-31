@@ -33,7 +33,7 @@ extern "C" __global__ void dfa(
 ) {
     constexpr int n = 4096 / THREADS;
     const int row = blockIdx.x;
-    const int first = row * 4096 + threadIdx.x;
+    const size_t first = size_t(row) * 4096 + threadIdx.x;
     const int t = row % width;
     int state = 0;
     #pragma unroll
@@ -92,7 +92,7 @@ def _kernel(device: torch.device) -> Callable[..., None] | None:
             return torch.cuda._compile_kernel(
                 f"#define THREADS {_THREADS}\n" + _SOURCE, "dfa"
             )
-    except OSError:
+    except (OSError, RuntimeError, ImportError):
         # PyTorch wheels can run without the CUDA toolkit needed by NVRTC.
         return None
 
@@ -107,6 +107,19 @@ def apply_mask(
     utf8_valid_bits: Tensor,
 ) -> Tensor | None:
     """Run one block per contiguous [16,384] row on the caller's CUDA stream."""
+    if any(
+        not x.is_contiguous() or x.device != logits.device
+        for x in (
+            logits,
+            input_ids,
+            pair_rows,
+            transition,
+            rolling_bits,
+            pair_valid_bits,
+            utf8_valid_bits,
+        )
+    ):
+        return None
     kernel = _kernel(logits.device)
     if kernel is None:
         return None
