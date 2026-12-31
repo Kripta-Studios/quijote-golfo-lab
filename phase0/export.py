@@ -18,6 +18,7 @@ def export_runtime(destination: str | Path) -> None:
     for name in (
         "_buffers",
         "_cuda",
+        "_fm_fallback",
         "bpe_product_dfa",
         "corpus",
         "fm_index",
@@ -27,5 +28,5 @@ def export_runtime(destination: str | Path) -> None:
     loader = (src / "_native.py").read_text(encoding="utf-8")
     for name in ("fm_query", "morph"):
         cpp = (src / f"native/{name}.cpp").read_text(encoding="utf-8")
-        loader += f'\n_EMBEDDED["{name}"] = rb"""{cpp}"""\n'
+        loader += f'\n_EMBEDDED["{name}"] = {cpp.encode("utf-8")!r}\n'
     (target / "_native.py").write_text(loader, encoding="utf-8")

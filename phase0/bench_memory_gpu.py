@@ -52,6 +52,14 @@ def benchmark() -> dict:
             "batch_future_diff": 0,
             "max_cpu_diff": float((predicted.cpu() - expected).abs().max()),
         }
+        if cls is CanonicalFMIndex:
+            assert results[name]["gpu_peak_bytes"] <= 1_300_000_000
+            torch.cuda.reset_peak_memory_stats()
+            full = model.query_batch(ids, probs)
+            assert full.sum(-1).sub(1).abs().max().item() < 1e-6
+            results[name]["full_order_peak_bytes"] = torch.cuda.max_memory_allocated()
+            assert results[name]["full_order_peak_bytes"] <= 1_300_000_000
+            del full
         print(name, results[name], flush=True)
     return results
 

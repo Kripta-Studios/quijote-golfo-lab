@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -143,23 +142,38 @@ struct Histogram {
     int total;
 };
 
+using Sparse = vector<vector<pair<int, float>>>;
+
+extern "C" Sparse *new_sparse(int rows) { return new Sparse(rows); }
+extern "C" void free_sparse(Sparse *rows) { delete rows; }
+
+extern "C" void pack_sparse(const Sparse *rows, int *offsets, int *positions, float *values) {
+    int pos = 0;
+    *offsets++ = 0;
+    for (auto &row : *rows) {
+        for (auto [column, weight] : row) {
+            positions[pos] = column;
+            values[pos++] = weight;
+        }
+        *offsets++ = pos;
+    }
+}
+
 // CPU inference writes each dense row exactly once. Only classes with observed
 // mass require an inverse lookup. GPU/autograd callers receive additive mass.
 struct Output {
     float *scale, *mass;
     const float *base;
     const int *offsets, *members;
-    int *columns;
-    void write(int t, float weight, const vector<double> &add, const vector<int> &touched,
-               atomic<int> &written) const {
+    Sparse *sparse;
+    void write(int t, float weight, const vector<double> &add, const vector<int> &touched) const {
         int64_t start = int64_t(t) * V;
         if (!base) {
             scale[t] = weight;
-            int pos = written.fetch_add(int(touched.size()), memory_order_relaxed);
-            for (int i : touched) {
-                columns[pos] = int(start) + i;
-                mass[pos++] = float(add[i]);
-            }
+            auto &row = (*sparse)[t];
+            row.reserve(touched.size());
+            for (int i : touched)
+                row.emplace_back(int(start) + i, float(add[i]));
             return;
         }
         auto out = mass + start;
@@ -186,11 +200,11 @@ struct Output {
 extern "C" int predict(const Matrix *views, int count, int k, const uint16_t *ids, int batch,
                         int width, int order, double discount, double theta, const Output *output) {
     vector<Histogram> cache(V);
-    atomic<int> written{0};
+    int written = 0;
     const int chunk = 64;
     int chunks = (width + chunk - 1) / chunk;
     int workers = min(32, batch * chunks);
-#pragma omp parallel for schedule(dynamic) num_threads(workers) if(workers > 1)
+#pragma omp parallel for schedule(dynamic) num_threads(workers) if (workers > 1) reduction(+ : written)
     for (int job = 0; job < batch * chunks; ++job) {
         Search query{views, count, k, {}, 0};
         vector<Run> contexts, next;
@@ -259,11 +273,13 @@ extern "C" int predict(const Matrix *views, int count, int k, const uint16_t *id
                     add[-neg] += increment;
                 }
             }
-            output->write(t, float(backoff), add, touched, written);
+            output->write(t, float(backoff), add, touched);
+            if (output->sparse)
+                written += int(touched.size());
             for (int i : touched)
                 add[i] = 0;
             touched.clear();
         }
     }
-    return written.load();
+    return written;
 }

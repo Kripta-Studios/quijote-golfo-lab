@@ -3,16 +3,16 @@
 import ctypes as ct
 import os
 import unicodedata as ud
-from functools import cache
 from pathlib import Path
-from typing import Self
+from typing import ClassVar, Self
 
 import numpy as np
 import torch
 from numpy.typing import ArrayLike, NDArray
 from torch import Tensor
 
-from ._buffers import CPUIndex
+from ._buffers import CPUIndex, host_ptr
+from ._fm_fallback import Search
 from ._native import library
 from .corpus import TOKENIZER, VOCAB_SIZE, token_bytes
 
@@ -57,12 +57,19 @@ class _Matrix(ct.Structure):
     ]
 
 
-@cache
-def _queries() -> ct.CDLL:
+def _queries() -> ct.CDLL | None:
     lib = library("fm_query")
+    if lib is None:
+        return None
     lib.counts.argtypes = [P, I, I, P, I, P]
     lib.predict.argtypes = [P, I, I, P, I, I, I, ct.c_double, ct.c_double, P]
     lib.predict.restype = I
+    lib.new_sparse.argtypes = [I]
+    lib.new_sparse.restype = P
+    lib.free_sparse.argtypes = [P]
+    lib.free_sparse.restype = None
+    lib.pack_sparse.argtypes = [P, P, P, P]
+    lib.pack_sparse.restype = None
     return lib
 
 
@@ -79,11 +86,12 @@ class _Query:
         sources = self._sources()
         matrices = (_Matrix * len(sources))()
         for i, (idx, sign) in enumerate(sources):
+            idx._ensure_host()
             matrices[i] = _Matrix(
-                idx.bits.data_ptr(),
-                idx.ranks.data_ptr(),
-                idx.cumulative.data_ptr(),
-                idx.offset.data_ptr(),
+                host_ptr(idx.bits),
+                host_ptr(idx.ranks),
+                host_ptr(idx.cumulative),
+                host_ptr(idx.offset),
                 int(idx.cumulative[-1]),
                 sign,
             )
@@ -99,8 +107,11 @@ class _Query:
         matrices, k, ids = self._prepare(context, top_k)
         if ids.ndim != 1:
             raise ValueError("Expected a single context")
+        lib = _queries()
+        if lib is None:
+            return Search(self._sources(), k).counts(ids)
         freq = np.zeros(VOCAB_SIZE, dtype=np.int32)
-        _queries().counts(
+        lib.counts(
             matrices, len(matrices), k, ids.ctypes.data, len(ids), freq.ctypes.data
         )
         return {int(i): int(freq[i]) for i in np.flatnonzero(freq)}
@@ -132,71 +143,52 @@ class _Query:
             return base_probs.float()
         matrices, k, ids = self._prepare(input_ids, top_k)
         order = min(ids.shape[1], max_order or ids.shape[1])
-        scale = torch.ones((*ids.shape, 1), device="cpu", dtype=torch.float32)
-        device = base_probs.device
-        p = base_probs.float()
         idx = self._sources()[0][0]
-        direct = device.type == "cpu" and not p.requires_grad
-        output = (P * 6)()
-        if direct:
-            p = p.contiguous()
-            mass = torch.empty_like(p)
-            output[2] = p.data_ptr()
-            if idx.canonical:
-                alphabet = idx.mapping.numpy()
-                members = np.argsort(alphabet, kind="stable").astype(np.int32)
-                offsets = np.cumsum(np.r_[0, np.bincount(alphabet)], dtype=np.int32)
-                output[3], output[4] = offsets.ctypes.data, members.ctypes.data
+        lib = _queries()
+        p = base_probs.float()
+        if lib is None:
+            sparse = Search(self._sources(), k).predict(ids, order, discount, theta)
         else:
+            args = (
+                matrices,
+                len(matrices),
+                k,
+                ids.ctypes.data,
+                *ids.shape,
+                order,
+                discount,
+                theta,
+            )
+            output = (P * 6)()
+            if p.device.type == "cpu" and not p.requires_grad:
+                p = p.contiguous()
+                result = torch.empty_like(p)
+                output[1], output[2] = host_ptr(result), host_ptr(p)
+                if idx.canonical:
+                    offsets, members, _ = idx._inverse_map()
+                    output[3], output[4] = host_ptr(offsets), host_ptr(members)
+                lib.predict(*args, output)
+                return result
             if base_probs.numel() >= 2**31:
                 raise ValueError("Split the query batch to fit int32 sparse positions")
-            capacity = ids.size * min(VOCAB_SIZE, k * order)
-            columns = torch.empty(capacity, device="cpu", dtype=torch.int32)
-            mass = torch.empty(capacity, device="cpu", dtype=torch.float32)
-            output[5] = columns.data_ptr()
-        output[0], output[1] = scale.data_ptr(), mass.data_ptr()
-        written = _queries().predict(
-            matrices,
-            len(matrices),
-            k,
-            ids.ctypes.data,
-            *ids.shape,
-            order,
-            discount,
-            theta,
-            output,
-        )
-        if direct:
-            return mass
-        positions = columns[:written].to(device=device, dtype=torch.long)
-        values = mass[:written].to(device)
-        result = p * scale.to(device)
-        if idx.canonical:
-            mapping = idx.mapping.to(device=device, dtype=torch.long)
-            # Fixed member order avoids atomic summation drift between GPU batches.
-            members = idx.mapping.argsort(stable=True).to(device)
-            sizes = torch.bincount(idx.mapping.long()).to(device)
-            totals = torch.segment_reduce(
-                p.index_select(-1, members),
-                "sum",
-                axis=2,
-                lengths=sizes.expand(*ids.shape, -1),
-                unsafe=True,
-            )
-            total = totals.index_select(-1, mapping)
-            conditional = torch.where(
-                total > 0,
-                p / torch.where(total > 0, total, 1.0),
-                1.0 / sizes[mapping],
-            )
-            additive = torch.zeros(p.shape, device=device, dtype=p.dtype)
-            additive.view(-1).scatter_(0, positions, values)
-            return torch.addcmul(
-                result, additive.index_select(-1, mapping), conditional
-            )
-        flat = result.contiguous().view(-1)
-        flat.scatter_add_(0, positions, values)
-        return flat.view_as(p)
+            scales = torch.empty(ids.size, device="cpu", dtype=torch.float32)
+            offsets = np.empty(ids.size + 1, dtype=np.int32)
+            output[0] = host_ptr(scales)
+            output[5] = lib.new_sparse(ids.size)
+            try:
+                written = lib.predict(*args, output)
+                positions = torch.empty(written, device="cpu", dtype=torch.int32)
+                values = torch.empty(written, device="cpu", dtype=torch.float32)
+                lib.pack_sparse(
+                    output[5],
+                    offsets.ctypes.data,
+                    host_ptr(positions),
+                    host_ptr(values),
+                )
+                sparse = scales, offsets, positions, values
+            finally:
+                lib.free_sparse(output[5])
+        return idx._compose(p, *sparse)
 
 
 class WaveletFMIndex(_Query, CPUIndex):
@@ -204,22 +196,16 @@ class WaveletFMIndex(_Query, CPUIndex):
 
     canonical = False
 
-    def __init__(
-        self,
-        *,
-        bits: Tensor,
-        ranks: Tensor,
-        cumulative: Tensor,
-        offset: Tensor,
-        mapping: Tensor,
-    ):
-        super().__init__(
-            bits=bits,
-            ranks=ranks,
-            cumulative=cumulative,
-            offset=offset,
-            mapping=mapping,
-        )
+    schema: ClassVar[dict[str, torch.dtype]] = {
+        "bits": torch.int64,
+        "ranks": torch.int32,
+        "cumulative": torch.int32,
+        "offset": torch.int32,
+        "mapping": torch.int32,
+    }
+
+    def _validate(self) -> None:
+        self._inverse = None
         if (
             self.cumulative.shape != (VOCAB_SIZE + 1,)
             or self.cumulative.dtype != torch.int32
@@ -247,6 +233,61 @@ class WaveletFMIndex(_Query, CPUIndex):
 
     def _sources(self) -> list[tuple[Self, int]]:
         return [(self, 1)]
+
+    def _inverse_map(self) -> tuple[Tensor, Tensor, Tensor]:
+        if self._inverse is None:
+            members = self.mapping.argsort(stable=True).int()
+            sizes = torch.bincount(self.mapping.long())
+            offsets = torch.nn.functional.pad(sizes.cumsum(0), (1, 0)).int()
+            self._inverse = offsets, members, sizes
+        return self._inverse
+
+    def _compose(
+        self,
+        p: Tensor,
+        scales: Tensor,
+        offsets: np.ndarray,
+        positions: Tensor,
+        values: Tensor,
+    ) -> Tensor:
+        device = p.device
+        flat = p.reshape(-1, VOCAB_SIZE)
+        result = (flat * scales.to(device)[:, None]).contiguous()
+        if self.canonical:
+            _, members, sizes = self._inverse_map()
+            members = members.to(device=device, dtype=torch.long)
+            sizes = sizes.to(device)
+            mapping = self.mapping.to(device=device, dtype=torch.long)
+            uniform = 1.0 / sizes[mapping]
+        # Bound both sparse transfers and dense class temporaries, independent of order.
+        for start in range(0, len(flat), 256):
+            stop = min(start + 256, len(flat))
+            section = slice(offsets[start], offsets[stop])
+            cols = (
+                positions[section].to(device=device, dtype=torch.long)
+                - start * VOCAB_SIZE
+            )
+            mass = values[section].to(device)
+            out = result[start:stop]
+            if not self.canonical:
+                out.view(-1).scatter_add_(0, cols, mass)
+                continue
+            base = flat[start:stop]
+            totals = torch.segment_reduce(
+                base.index_select(1, members),
+                "sum",
+                axis=1,
+                lengths=sizes.expand(len(base), -1),
+                unsafe=True,
+            )
+            total = totals.index_select(1, mapping)
+            conditional = torch.where(
+                total > 0, base / torch.where(total > 0, total, 1.0), uniform
+            )
+            additive = torch.zeros_like(out)
+            additive.view(-1).scatter_(0, cols, mass)
+            out.addcmul_(additive.index_select(1, mapping), conditional)
+        return result.view_as(p)
 
     @classmethod
     def build_from_tokens(
