@@ -47,13 +47,35 @@ def test_top_eight_backoff_and_prefix(alphabet: dict[bytes, int]) -> None:
     ids = torch.tensor(rows[:1, :-1])
     base = torch.full((*ids.shape, VOCAB_SIZE), 1 / VOCAB_SIZE)
     probs = trie.query_batch(ids, base)
-    expected = 0.6 * base[0, -1]
-    expected[top] += 1 / 20
+    expected = base[0, -1].clone()
+    mask = trie.continuation_mask
+    expected[mask] *= 0.6
+    expected[top] += base[0, -1, mask].sum() / 20
     torch.testing.assert_close(probs[0, -1], expected)
     torch.testing.assert_close(probs.sum(-1), torch.ones_like(ids, dtype=torch.float))
     empty = MorphSuffixTrie.build_from_tokens(rows, n_rows=0)
     assert torch.equal(empty.query_batch(ids, base), base)
     assert MorphSuffixTrie.build_from_tokens(rows, n_rows=4).totals.numel() == 0
+
+
+@pytest.mark.parametrize("word,ending", [(" lanen", "gatik"), (" bertako", "entzat")])
+def test_preserve_word_endings(word, ending):
+    tokenizer = Tokenizer.from_file(str(TOKENIZER))
+    prefix = tokenizer.encode(word).ids
+    sequence = tokenizer.encode(word + ending).ids
+    assert sequence[:-1] == prefix
+    trie = MorphSuffixTrie.build_from_tokens(np.array([sequence] * 30))
+    ids = torch.tensor([prefix])
+    p = torch.full((*ids.shape, VOCAB_SIZE), 1 / VOCAB_SIZE)
+    out = trie.query_batch(ids, p)
+    for text in (" artean", ",", ".", "  ", "2"):
+        i = tokenizer.encode(text).ids[0]
+        assert out[0, -1, i] == p[0, -1, i]
+    assert out[0, -1, sequence[-1]] > p[0, -1, sequence[-1]]
+    torch.testing.assert_close(out.sum(-1), torch.ones_like(ids, dtype=torch.float))
+    assert torch.equal(
+        out[..., ~trie.continuation_mask], p[..., ~trie.continuation_mask]
+    )
 
 
 def test_round_trip_causality_and_reset(

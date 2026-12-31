@@ -259,12 +259,14 @@ extern "C" int morph_find(const Tables *tables, const Byte *key) {
 }
 
 extern "C" void morph_query(const Token *ids, int rows, int cols, const Alphabet *abc,
-                            const Tables *tables, int *tokens, float *mass, float *scale) {
+                            const Tables *tables, int *tokens, float *mass, float *scale,
+                            Byte *pending) {
     #pragma omp parallel for if(rows >= 4) num_threads(std::max(1, std::min(rows, omp_get_max_threads())))
     for (int row = 0; row < rows; ++row) {
         Word state;
         for (int t = row * cols; t < (row + 1) * cols; ++t) {
             state.advance(ids[t], *abc);
+            pending[t] = state.dec.remaining;
             int node = tables->find(state.key);
             if (node < 0) continue;
             float denom = float(tables->totals[node]) + tables->types[node];
