@@ -18,7 +18,9 @@ from .ppmi_svd_init import SHARD, train_rows
 
 @torch.no_grad()
 def main() -> None:
-    lab = Path(__file__).resolve().parents[3]
+    from .gpu_lock import find_lab_root
+
+    lab = find_lab_root(Path(__file__))
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(lab / "parametro-golfo/leaderboard"))
     verifier = importlib.import_module("verificar")

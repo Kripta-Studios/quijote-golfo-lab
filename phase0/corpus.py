@@ -8,7 +8,15 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-LAB = Path(__file__).resolve().parents[3]
+
+def _find_lab_root(start: Path) -> Path:
+    for parent in start.resolve().parents:
+        if (parent / "parametro-golfo").is_dir():
+            return parent
+    return start.resolve().parents[1]
+
+
+LAB = _find_lab_root(Path(__file__))
 TOKENIZER = LAB / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json"
 TRAIN = LAB / "datos/data/train-00000-of-00004.parquet"
 OUTPUT = LAB / "artifacts/phase0"

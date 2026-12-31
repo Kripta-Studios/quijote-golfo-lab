@@ -22,7 +22,12 @@ def test_canonical_keeps_ordinals_and_partial_utf8_distinct():
 
 
 def test_official_canonical_class_count():
-    path = Path("../../parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json")
+    from quijote_x.gpu_lock import find_lab_root
+
+    path = (
+        find_lab_root(Path(__file__))
+        / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json"
+    )
     if not path.exists():
         pytest.skip("official tokenizer is not installed")
     canonical, pieces, lengths, resets = tokenizer_tables(path)

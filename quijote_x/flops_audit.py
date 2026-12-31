@@ -24,7 +24,7 @@ from torch.utils.flop_counter import FlopCounterMode
 from .blocks import ReadoutSkip
 from .chorus_engram import BilinearEngramToLogits, ChorusBank, FactorEngramInjector
 from .config import QuijoteXConfig
-from .gpu_lock import gpu_lock
+from .gpu_lock import find_lab_root, gpu_lock
 from .modeling_quijote_x import QuijoteXForCausalLM, QuijoteXLayer
 from .tri_sparse import UnifiedUltraMemV2
 
@@ -88,7 +88,7 @@ def audit_phase(
         if ids.is_cuda:
             bank = ChorusBank(config)
             bank.load_tokenizer(
-                Path(__file__).resolve().parents[3]
+                find_lab_root(Path(__file__))
                 / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json"
             )
             with counter:
@@ -252,7 +252,9 @@ def main() -> None:
     parser.add_argument("--cuda", action="store_true")
     cuda = parser.parse_args().cuda
     torch.set_num_threads(4)
-    lock = Path(__file__).resolve().parents[3] / "artifacts/gpu.lock"
+    from .gpu_lock import find_lab_root
+
+    lock = find_lab_root(Path(__file__)) / "artifacts/gpu.lock"
     with (
         gpu_lock(lock) if cuda else nullcontext(),
         torch.device("cuda" if cuda else "cpu"),

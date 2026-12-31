@@ -23,7 +23,9 @@ def _release(module: nn.Module, inputs: tuple, output: object) -> None:
 
 @torch.no_grad()
 def main() -> None:
-    lab = Path(__file__).resolve().parents[3]
+    from .gpu_lock import find_lab_root
+
+    lab = find_lab_root(Path(__file__))
     tokenizer = lab / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json"
     tokens = torch.from_numpy(
         next(train_rows(lab / "datos/data" / SHARD))[:1, :192].copy()

@@ -757,14 +757,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--gpu-lock",
         type=Path,
-        default=Path(__file__).resolve().parents[3] / "artifacts/gpu.lock"
-        if os.name == "nt"
-        else Path("/tmp/quijote-gpu.lock"),
+        default=None,
     )
     args = parser.parse_args(argv)
-    from quijote_x.config import QuijoteXConfig
-    from quijote_x.modeling_quijote_x import QuijoteXForCausalLM
     from safetensors.torch import load_file
+
+    from quijote_x.config import QuijoteXConfig
+    from quijote_x.gpu_lock import find_lab_root
+    from quijote_x.modeling_quijote_x import QuijoteXForCausalLM
+
+    if args.gpu_lock is None:
+        args.gpu_lock = (
+            find_lab_root(Path(__file__)) / "artifacts/gpu.lock"
+            if os.name == "nt"
+            else Path("/tmp/quijote-gpu.lock")
+        )
 
     audit = json.loads(args.audit.read_text(encoding="utf-8"))
     cfg = config_from_audit(audit, args.track, args.microbatch, args.seed)

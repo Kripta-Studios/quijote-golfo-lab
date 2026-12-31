@@ -145,7 +145,9 @@ def test_configured_rms_norm_epsilon():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("sparse_dtype", [torch.float32, torch.bfloat16])
 def test_grouped_expert_amp(sparse_dtype):
-    with gpu_lock(Path(__file__).resolve().parents[3] / "artifacts/gpu.lock"):
+    from quijote_x.gpu_lock import find_lab_root
+
+    with gpu_lock(find_lab_root(Path(__file__)) / "artifacts/gpu.lock"):
         torch.manual_seed(101)
         config = Config.tiny_smoke(phase_a=True, use_grouped_mm=True, m_exp=16)
         model = Model(config).cuda().train()
@@ -204,7 +206,9 @@ def test_export(model, tmp_path, monkeypatch):
     assert "--" not in json.dumps(
         json.loads((tmp_path / "config.json").read_text())["auto_map"]
     )
-    leaderboard = Path(__file__).resolve().parents[3] / "parametro-golfo/leaderboard"
+    from quijote_x.gpu_lock import find_lab_root
+
+    leaderboard = find_lab_root(Path(__file__)) / "parametro-golfo/leaderboard"
     if (leaderboard / "verificar.py").exists():
         monkeypatch.setattr(sys, "dont_write_bytecode", True)
         monkeypatch.syspath_prepend(str(leaderboard))
