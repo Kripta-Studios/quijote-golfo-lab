@@ -2,6 +2,16 @@
 
 The goal was to deliver causal probability experts for Session 2 and verify them on all 500,000 Minigolfo rows. The DFA rejected **0 of 500,000,000 training targets**. The baseline gained **0.001399926 BPB**. The one missed target was the sub-millisecond dense FP32 mask.
 
+## Council audit
+
+At 8 × 1,000 × 16,384, canonical FM peak allocated CUDA memory fell from 4,086,739,456 bytes to **1,200,754,688 bytes** at order 24. Full order peaked at **1,200,754,688 bytes**. Both passed the 1.3 GB cap in `phase0.bench_memory_gpu`. The largest absolute difference from CPU was 5.96e-08. The batch and future differences were zero. See `memory_gpu.json`.
+
+The canonical GPU query now composes at most 256 positions per chunk. The CPU builder for sparse results stores the observed entries in each row. At full order on the first eight training windows, the packed canonical result contained 803,902 entries and occupied 6,495,220 bytes including row offsets and scales. This counts the packed arrays alone. The old worst-case position and mass arrays reserved 1,048,576,000 bytes.
+
+With compiler discovery disabled, a 64-position comparison on the saved full indexes gave maximum absolute differences of 0 for raw FM, 5.96e-8 for canonical FM and 0 for morphology. The trie also matched all sparse outputs bit for bit. See `fallback_parity.json`. Tests cover signed block queries, top-k ties, split UTF-8 letters, compilation failures and a read-only package cache.
+
+The morphology expert now redistributes only the neural mass assigned to continuations. For complete characters it uses tokens starting with a letter, including partial byte prefixes with a possible letter completion. Inside a split character it uses continuation bytes. With the saved trie, the conditional scales after ` lanen` and ` bertako` were 0.03125 and 0.14535. The changes to the probabilities of ` artean`, comma and period were exactly zero for both words. The probabilities of `gatik` and `entzat` rose from 1/16,384 to 0.283659 and 0.008660 respectively under a uniform base.
+
 ## Measurements
 
 Windows, Ryzen 9 9955HX, 32 OpenMP threads, MinGW GCC 15.2, RTX 5070 Ti Laptop GPU, shared Python 3.11.15, Torch 2.11.0+cu128 and tokenizers 0.22.2. The local artifacts live in `../../artifacts/phase0/`. All four safetensors files passed tensor-by-tensor reload checks. Build times are single runs excluding Parquet reads and saves. Peak RAM is the process peak working set, including the input and libraries.
@@ -23,12 +33,12 @@ Windows, Ryzen 9 9955HX, 32 OpenMP threads, MinGW GCC 15.2, RTX 5070 Ti Laptop G
 
 | Expert | CPU dense, order 24 | CPU dense, all orders | GPU dense, order 24 |
 |---|---:|---:|---:|
-| Raw | 10.37 [8.83, 13.46] | 10.05 [9.32, 14.04] | 6.56 [6.34, 6.76] |
-| Canonical | 9.23 [8.09, 9.46] | 9.35 [8.83, 9.86] | 9.92 [9.58, 10.44] |
+| Raw | 10.37 [8.83, 13.46] | 10.05 [9.32, 14.04] | 9.13 [8.84, 9.69] |
+| Canonical | 9.23 [8.09, 9.46] | 9.35 [8.83, 9.86] | 9.99 [9.74, 10.37] |
 
-The trie stored 119,424,945 retained boundaries, 1,499,486 nodes and 5,543,314 choices. Sparse CPU lookup with Witten-Bell smoothing took 0.065 [0.041, 0.362] µs/token. Dense CPU output took 4.471 [3.951, 4.650] and dense GPU output took 0.419 [0.384, 0.456]. Verified final-token hits for *etxeetatik* (89), *taldearekin* (835), *lanengatik* (61), *bertakoentzat* (15), *administraciones* (2,640), *organizacións* (2,171) and *declaracions* (1,199). CPU medians use five warm runs for FM and nine for morphology. GPU medians use seven. See `morph_verification.json` and `memory_gpu.json`.
+The trie stored 119,424,945 retained boundaries, 1,499,486 nodes and 5,543,314 choices. Sparse CPU lookup with Witten-Bell smoothing took 0.074 [0.068, 0.170] µs/token. Dense CPU output took 9.981 [9.200, 12.819] and dense GPU output took 0.678 [0.613, 0.800]. Verified final-token hits for *etxeetatik* (89), *taldearekin* (835), *lanengatik* (61), *bertakoentzat* (15), *administraciones* (2,640), *organizacións* (2,171) and *declaracions* (1,199). CPU medians use five warm runs for FM and nine for morphology. GPU medians use seven. See `morph_verification.json`, `morph_gated_cpu.json` and `memory_gpu.json`.
 
-## Frozen baseline
+## Frozen baseline at 7245195
 
 A single paired run used identical FP32 logits from `rubenfb23/parametro-golfo-baseline/ck_100`, lm-eval 0.4.13 rolling windows, prefix ID 1, the bits-per-byte metric and official language weights. It covered 600 documents, 4,643,844 bytes and 1,291,570 targets in 47.41 s. Maximum difference from the published baseline by language was 6.60e-9 BPB. Only the DFA was applied. No exam data entered the builders or tuning. See `baseline_dfa_bpb.json`.
 
@@ -44,7 +54,9 @@ A single paired run used identical FP32 logits from `rubenfb23/parametro-golfo-b
 
 Import the four experts and `HybridFMIndex` from `phase0`. Use `BPEProductDFA.from_tokenizer_json(path)` and `apply_mask(logits, input_ids)` for normalized log probabilities. The memory experts accept `query_batch(input_ids, base_probs)` and return FP32 probabilities on the neural device. Apply the DFA to the final mixture too. Use `top_k=None` for untruncated FM smoothing. With the default 64, omitted mass backs off to the next shorter context. The default discount is 0.5 and concentration is 1. Set concentration via `theta=0` for PPM-D. The canonical expert splits zero-neural-mass classes uniformly.
 
-For training, `bank.for_block(m, epoch=1)` reads earlier blocks only. Later epochs subtract block m before pruning. Build each exported view with `n_rows=rows_seen` at that cut. The full artifacts here are for ck_100. The wrapper can register the experts as submodules. `phase0.export.export_runtime(directory)` stages Python sources that embed the two C++ query kernels. The target needs g++ with OpenMP and a writable cache. The staging test loads the experts from the verifier's file subset. It does not run an official wrapper submission.
+For training, `bank.for_block(m, epoch=1)` reads earlier blocks only. Later epochs subtract block m before pruning. Build each exported view with `n_rows=rows_seen` at that cut. The full artifacts here are for ck_100.
+
+Register the four experts as submodules with empty constructors. One safetensors checkpoint can restore the module under `torch.device("meta")` with `load_state_dict(..., assign=True)`. The three memory indexes keep contiguous CPU buffers when the parent moves to CUDA. `phase0.export.export_runtime(directory)` embeds the C++ query sources in Python. Native compilation retries in the system temporary directory if the package cache is read-only. Inference falls back to NumPy and PyTorch if compilation fails. New index builds require GCC with OpenMP. The staging test loads the verifier's file subset. It does not run an official wrapper submission.
 
 ## Reproduce
 
@@ -67,4 +79,4 @@ foreach ($view in 'raw','canonical') {
 & $py -m phase0.bench_memory_gpu
 ```
 
-The paired measurement used `& $py -m phase0.eval_dfa`. All 30 tests passed with warnings as errors. Ruff checks and formatting passed. The local decision log is `session1_decisions.tsv` in the artifacts directory.
+The paired measurement used `& $py -m phase0.eval_dfa`. The audit removed a second log-softmax in the evaluation script. The BPB table records the original run. The audit did not repeat the held-out evaluation. All 48 tests passed with warnings as errors. Ruff checks and formatting passed. The local decision log is `session1_decisions.tsv` in the artifacts directory.
