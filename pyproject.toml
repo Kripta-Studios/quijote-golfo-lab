@@ -1,0 +1,29 @@
+[project]
+name = "quijote-golfo-lab"
+version = "0.1.0"
+description = "Quijote-X Tri-Sparse & Phase-0 Causal Adaptation Lab for cervanteslabs/parametro-golfo"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12,<3.13"
+authors = [
+    { name = "Kripta Studios" }
+]
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.57,<5",
+    "datasets<4.5",
+    "lm-eval[hf]==0.4.13",
+    "safetensors>=0.4.5",
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "huggingface-hub>=0.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.7",
+]
+cloud = [
+    "runpod>=1.7",
+]

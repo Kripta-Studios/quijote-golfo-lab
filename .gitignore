@@ -1,0 +1,48 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python / uv / virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Training artifacts, datasets, weights & binary indices (never commit to Git)
+datos/
+data/
+resultados/
+results/
+checkpoints/
+ckpts/
+*.safetensors
+*.safetensors.index.json
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.parquet
+*.arrow
+*.npy
+*.npz
+*.fm
+*.sa
+*.bwt
+*.trie
+*.log
+metrics.jsonl
+wandb/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

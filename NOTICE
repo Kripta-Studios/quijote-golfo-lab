@@ -1,0 +1,20 @@
+Quijote-X & Phase-0 Causal Adaptation Lab (quijote-golfo-lab)
+Copyright 2026 Kripta Studios (https://github.com/Kripta-Studios)
+
+This product includes software developed by Kripta Studios
+(Álvaro Schwiedop / Kripta-Studios) for the CervantesLabs "Parámetro golfo"
+open language-modeling architecture benchmark.
+
+Pursuant to Section 4(d) of the Apache License, Version 2.0, any redistribution
+or derivative work of this repository, in source or binary form, MUST retain
+this NOTICE file and preserve all copyright and attribution notices herein.
+
+Third-Party & Community Attributions:
+- Benchmark framework, official 16k BPE tokenizer (spanislm-16k-baseline),
+  held-out BPB v1.2 evaluation suite, and baseline reference implementation:
+  CervantesLabs / parametro-golfo (https://github.com/cervanteslabs/parametro-golfo),
+  licensed under the Apache License, Version 2.0.
+- Training corpus: rubenfb23/parametro-golfo-train (FineWeb-2 under ODC-BY;
+  FineWiki under CC BY-SA 4.0 / GFDL).
+- Community architectural ideas evaluated and credited in docs/ and future PRs
+  follow their respective authors' attributions in cervanteslabs/parametro-golfo.
