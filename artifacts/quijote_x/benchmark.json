@@ -1,0 +1,94 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+  "torch": "2.11.0+cu128",
+  "memory_bytes": 12820480000,
+  "free_start_bytes": 11559501824,
+  "seed": 101,
+  "method": "BF16 params, train shard rows 0:mb, T=1000, shifted CE, layer checkpoint, grouped_mm, one warmup, no optimizer",
+  "ultramem": {
+    "tokens": 8000,
+    "samples_tok_s": [
+      696221.2585718526,
+      708328.1667536356,
+      708836.5319636291,
+      666594.4523903306,
+      705921.803330835
+    ],
+    "median_tok_s": 705921.803330835,
+    "peak_allocated_bytes": 558734848,
+    "peak_reserved_bytes": 662700032,
+    "loss": 0.009972350671887398
+  },
+  "mini_phase_a_pr149": {
+    "future_diff": 0.0,
+    "batch_diff": 0.0,
+    "eos_reset_diff": 0.0,
+    "state_leak_diff": 0.0
+  },
+  "mini_phase_a_mb4": {
+    "tokens": 4000,
+    "samples_tok_s": [
+      4098.580702351341,
+      4019.4767766412874,
+      4401.281565163839,
+      4136.264690229554,
+      3170.581317329862
+    ],
+    "median_tok_s": 4098.580702351341,
+    "peak_allocated_bytes": 4669594624,
+    "peak_reserved_bytes": 5171576832,
+    "loss": 9.795341491699219
+  },
+  "mini_phase_a_mb8": {
+    "tokens": 8000,
+    "samples_tok_s": [
+      5910.541006521628,
+      6610.158077743149,
+      6483.854917826534,
+      6171.173860553591,
+      6616.713785839541
+    ],
+    "median_tok_s": 6483.854917826534,
+    "peak_allocated_bytes": 4859111424,
+    "peak_reserved_bytes": 6109003776,
+    "loss": 9.799117088317871
+  },
+  "growth": {
+    "max_abs_diff": 0.0,
+    "inserted_tensors": 348
+  },
+  "mini_final_pr149": {
+    "future_diff": 0.0,
+    "batch_diff": 0.0,
+    "eos_reset_diff": 0.0,
+    "state_leak_diff": 0.0
+  },
+  "mini_final_mb4": {
+    "tokens": 4000,
+    "samples_tok_s": [
+      1986.5089225803881,
+      2058.6917579976252,
+      1971.566559953021,
+      1769.5954045744338,
+      1986.6945108968087
+    ],
+    "median_tok_s": 1986.5089225803881,
+    "peak_allocated_bytes": 7224260096,
+    "peak_reserved_bytes": 7860125696,
+    "loss": 9.795736312866211
+  },
+  "mini_final_mb8": {
+    "tokens": 8000,
+    "samples_tok_s": [
+      4520.702670786637,
+      4442.325702008952,
+      4350.79881754291,
+      3764.1663222365946,
+      3787.3539021602855
+    ],
+    "median_tok_s": 4350.79881754291,
+    "peak_allocated_bytes": 7447466496,
+    "peak_reserved_bytes": 8363442176,
+    "loss": 9.798157691955566
+  }
+}

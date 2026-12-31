@@ -1,0 +1,10 @@
+{
+  "max_abs_diff": 0.0,
+  "inserted_tensors": 340,
+  "parameters": 6334523518,
+  "gpu": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+  "cpu_offload": true,
+  "dtype": "bfloat16",
+  "peak_allocated_bytes": 9679696384,
+  "tokens": 192
+}
