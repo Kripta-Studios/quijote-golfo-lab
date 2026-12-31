@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +48,11 @@ def batches(path: str | Path = TRAIN, n_rows: int | None = None) -> Iterator[Row
             raise ValueError("Prefix outside shard")
         if remaining == 0:
             return
-        for batch in file.iter_batches(batch_size=2048, columns=["tokens"]):
+        groups = (
+            file.iter_batches(batch_size=2048, columns=["tokens"], row_groups=[i])
+            for i in range(file.num_row_groups)
+        )
+        for batch in chain.from_iterable(groups):
             col = batch.column(0).slice(0, remaining)
             if col.null_count or not np.all(
                 col.value_lengths().to_numpy() == ROW_WIDTH
