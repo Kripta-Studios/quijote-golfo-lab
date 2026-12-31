@@ -37,6 +37,34 @@ def test_reject_other_shards_before_opening(tmp_path):
         next(train_rows(tmp_path / "train-00001-of-00004.parquet"))
 
 
+@pytest.mark.parametrize(("preset", "rank"), [("mini", 128), ("golfo", 192)])
+def test_preset_output_path_and_table_widths(tmp_path, monkeypatch, preset, rank):
+    import sys
+    from functools import partial
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from safetensors.torch import load_file
+
+    from quijote_x import ppmi_svd_init as init
+
+    tokenizer = Path(init.__file__).with_name("spanislm_vocab.json")
+    monkeypatch.chdir(tmp_path)
+    tokens = np.random.default_rng(42).integers(2, 60, 1001, dtype=np.uint16)
+    pq.write_table(pa.table({"tokens": pa.array([tokens])}), init.SHARD)
+    small = partial(init.PRESETS[preset], exact_slots=512, canonical_slots=256)
+    monkeypatch.setitem(init.PRESETS, preset, small)
+    args = ["ppmi_svd_init", init.SHARD, str(tokenizer)]
+    if preset == "golfo":
+        args.extend(["--preset", preset])
+    monkeypatch.setattr(sys, "argv", args)
+    init.main()
+    state = load_file(f"artifacts/quijote_x/ppmi_svd_{preset}.safetensors")
+    assert state["exact.weight"].shape == (512, rank)
+    assert state["canonical.weight"].shape == (256, rank // 2)
+
+
 def test_pmi_matches_hand_calculation():
     counts = csr_matrix([[3, 1, 0], [1, 3, 0]], dtype=np.float32)
     result = positive_pmi(counts)

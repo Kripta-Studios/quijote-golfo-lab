@@ -60,9 +60,11 @@ class Experts(nn.Module):
             and hasattr(F, "grouped_mm")
         ):
             offsets = counts.cumsum(0, dtype=torch.int32)
-            gate = F.grouped_mm(x, self.W_gate.mT, offs=offsets)
-            up = F.grouped_mm(x, self.W_up.mT, offs=offsets)
-            return F.grouped_mm(F.silu(gate) * up, self.W_down.mT, offs=offsets)
+            gate = F.grouped_mm(x, self.W_gate.to(x.dtype).mT, offs=offsets)
+            up = F.grouped_mm(x, self.W_up.to(x.dtype).mT, offs=offsets)
+            return F.grouped_mm(
+                F.silu(gate) * up, self.W_down.to(x.dtype).mT, offs=offsets
+            )
         parts = x.split(counts.tolist())
         outputs = []
         for rows, gate, up, down in zip(
@@ -109,7 +111,7 @@ class ReverseTaperedLatentMoE(nn.Module):
             weights = weights.repeat_interleave(len(selected) // len(weights), dim=0)
         load = self.bias_bal.new_zeros(self.bias_bal.shape, dtype=torch.float32)
         load.scatter_add_(0, selected.flatten(), weights.expand_as(selected).flatten())
-        load /= load.sum()
+        load /= load.sum().clamp_min(1e-12)
         target = torch.full_like(load, 0.15 / 16)
         target[: self.num_experts] = 0.85 / self.num_experts
         self.bias_bal.add_((target - load).sign(), alpha=gamma_bal)

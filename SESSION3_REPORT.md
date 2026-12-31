@@ -22,6 +22,21 @@ Both ran on the RTX 5070 Ti Laptop GPU. [Golfo](artifacts/quijote_x/golfo_growth
 
 The blueprints give global attention indices for Phase A but leave the complete mapping open. Mini retains final indices `0,1,2,3,5,6,8,10,11,14,16,19`. Golfo retains `0,1,2,3,4,5,6,7,9,13,14,15,16,20,22,23`. Phase A reads the retained states at the final readout boundaries, so learned readout weights survive expansion. Applying the depth fractions independently to each phase would move the taps. The auxiliary CPL tap follows the requested zero-based floor of 2L/3, hence L13 for Mini final despite the L14 label in docs/02. The 18-layer preset uses a fixed depth and a 5/6/5 reverse taper. The proxy quarters each production table's slot count.
 
+## Session 4 integration checks
+
+The CUDA AMP regression runs a training forward and backward on the small Phase A preset with grouped experts and FP32 master weights. A second run casts G4b and G4c to BF16. Both failed before the fix because the grouped kernel received BF16 activations and FP32 matrices. Casting the three expert matrices at dispatch keeps the master gradients in FP32. Both runs now produce finite, nonzero expert and sparse table gradients. PyTorch reports an unfused RMSNorm fallback for mixed input and weight dtypes.
+
+G3a contains the tied token embedding and the per-layer unigram embeddings. G3b excludes all embeddings. Both refreshed audits agreed on the group counts. The parameter totals and FLOPs stayed unchanged.
+
+| Preset | PLE parameters moved | G3a | G3b |
+| --- | ---: | ---: | ---: |
+| Mini Phase A | 5,767,168 | 14,155,776 | 154,810 |
+| Mini final | 9,961,472 | 18,350,080 | 237,886 |
+| Golfo Phase A | 7,864,320 | 18,350,080 | 233,978 |
+| Golfo final | 12,058,624 | 22,544,384 | 331,902 |
+
+With the default 16 CPU threads, the original export comparison differed by up to 1.78814e-7. The FP32 test now allows absolute and relative tolerances of 1e-5 against the original model and 1e-6 across different sparse batch sizes. The local and automatic loaders must produce identical logits. State dictionaries and same-batch causality checks remain exact.
+
 ## RTX 5070 Ti results
 
 [Raw samples, losses and GPU metadata](artifacts/quijote_x/benchmark.json) record 12,820,480,000 device bytes and 11,559,501,824 free bytes at startup. Each case used one warmup, then five synchronized wall-clock samples with seed 101. The run used rows 0 through microbatch minus one of the first training shard, 1,000 input IDs per row, shifted FP32 cross-entropy, BF16 model weights, grouped expert GEMMs, and backward. The timer excludes data loading, gradient clearing and validation. Each iteration checked loss and a nonzero finite gradient. The results exclude optimizer states and updates. They do not establish that full optimizer training fits 12 GB.
@@ -74,26 +89,28 @@ The [full Mini export](artifacts/quijote_x/export.json) loaded the PPMI initiali
 
 ## Train-only initialization
 
+The CLI defaults to `--preset mini`. Use `--preset golfo` for widths 192 and 96 and the default output `artifacts/quijote_x/ppmi_svd_golfo.safetensors`. The CLI tests exercise both widths and output names with reduced slot counts and a synthetic training shard. The full-shard results below cover Mini.
+
 The CPU initializer read only `train-00000-of-00004.parquet`, 500,000 rows of 1,001 token IDs. External sorting counted 1,493,247,955 valid context-target pairs. The top 500,000 contexts comprised 272,678 bigrams, 175,094 trigrams and 52,228 four-grams. Their 526,623,690 observations gave 84,812,848 distinct cells and 78,941,942 positive PPMI entries. The rank-128 randomized decomposition uses 16 oversampling columns and two power iterations. Canonical bigrams and trigrams use the first 64 components. The initializer averages hash collisions and fills untouched buckets with Gaussian samples. This CPU preprocessing used no neural training FLOPs.
 
 The local artifact `artifacts/quijote_x/ppmi_svd_mini.safetensors` is 1,342,177,560 bytes. Git ignores weights. Both FP32 tables were finite with sample standard deviation 0.019999999552965164. Exact had 794,728 occupied buckets and canonical had 547,224. SHA-256 is `d4973626ca7966cc9a983809f1db89a9464065c9a31c39d31c928e514504f8f8`.
 
 ## Reproduction
 
-Ruff passed and pytest passed 42 tests. The [decision log](artifacts/quijote_x/decisions.tsv) records the changes prompted by failed checks. Boundary Discipline and Type System Discipline put schedule checks in the typed config and the growth entry point. Subtract Before You Add kept the latent projections shared. Fix Root Causes led to fixed-size evaluation GEMMs after the prefix test exposed rounding differences. Prove It Works led to both full-sized growth checks and the verifier-filtered checkpoint reload.
+Ruff passed. Both verbose and quiet pytest runs passed all 47 tests with `OMP_NUM_THREADS` unset, including both CUDA AMP cases. The [decision log](artifacts/quijote_x/decisions.tsv) records the original implementation decisions. The CPU audit writes `flops_cpu.json` and the CUDA audit writes `flops_audit_report.json`.
 
 The shared interpreter reported Python 3.11.15, Torch 2.11.0+cu128 and Transformers 4.57.6. The project metadata requests Python 3.12. These runs used the supplied environment unchanged. Run the following in PowerShell at the worktree root. The CUDA commands acquire the shared lock and release it on exit.
 
 ```powershell
 $py = "../../.venv/Scripts/python.exe"
 $env:HF_MODULES_CACHE = "$pwd/.pytest_cache/hf"
-$env:OMP_NUM_THREADS = "4"
-$env:OPENBLAS_NUM_THREADS = "4"
 & $py -m ruff check
-& $py -m pytest -q --basetemp=.pytest_cache/full
+& $py -m pytest -v
+& $py -m pytest -q
 & $py -m quijote_x.ppmi_svd_init ../../datos/data/train-00000-of-00004.parquet ../../parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json
 & $py -m quijote_x.verify_export
 & $py -m quijote_x.benchmark
 & $py -m quijote_x.verify_growth
+& $py -m quijote_x.flops_audit
 & $py -m quijote_x.flops_audit --cuda
 ```

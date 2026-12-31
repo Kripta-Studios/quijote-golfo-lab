@@ -4,13 +4,15 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .config import QuijoteXConfig
+from .config import DEFAULT_RMS_NORM_EPS, QuijoteXConfig
 
 
 class CleanCLBSublayer(nn.Module):
-    def __init__(self, d: int, stream: int) -> None:
+    def __init__(
+        self, d: int, stream: int, *, eps: float = DEFAULT_RMS_NORM_EPS
+    ) -> None:
         super().__init__()
-        self.norm = nn.RMSNorm(d, eps=1e-6)
+        self.norm = nn.RMSNorm(d, eps=eps)
         self.read_logits = nn.Parameter(torch.zeros(2))
         self.a = nn.Parameter(torch.zeros(()))
         self.beta = nn.Parameter(torch.tensor([1.0 - stream, float(stream)]))
@@ -222,11 +224,11 @@ class SplineKAN7SwiGLU(nn.Module):
 
 
 class ReadoutSkip(nn.Module):
-    def __init__(self, d: int) -> None:
+    def __init__(self, d: int, *, eps: float = DEFAULT_RMS_NORM_EPS) -> None:
         super().__init__()
-        self.norm_3q = nn.RMSNorm(d, eps=1e-6)
-        self.norm_half = nn.RMSNorm(d, eps=1e-6)
-        self.norm = nn.RMSNorm(d, eps=1e-6)
+        self.norm_3q = nn.RMSNorm(d, eps=eps)
+        self.norm_half = nn.RMSNorm(d, eps=eps)
+        self.norm = nn.RMSNorm(d, eps=eps)
         self.eta = nn.Parameter(torch.zeros(2))
         self.lambda_back = nn.Parameter(torch.zeros(()))
 

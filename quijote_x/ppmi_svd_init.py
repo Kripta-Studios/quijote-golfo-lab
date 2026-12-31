@@ -1,4 +1,4 @@
-"""Build Mini's train-only spectral Chorus initialization on CPU."""
+"""Build the Mini or Golfo train-only spectral Chorus initialization on CPU."""
 
 from argparse import ArgumentParser
 from collections.abc import Iterator
@@ -18,6 +18,7 @@ from .chorus_engram import hash_ngrams, tokenizer_tables
 from .config import QuijoteXConfig
 
 SHARD = "train-00000-of-00004.parquet"
+PRESETS = {"mini": QuijoteXConfig.mini_final, "golfo": QuijoteXConfig.golfo_final}
 VOCAB_SIZE = 16384
 BUCKET_BITS = 5
 BUCKETS = 1 << BUCKET_BITS
@@ -192,9 +193,15 @@ def bucket_table(
 
 
 def save_initialization(
-    keys: Keys, matrix: csr_matrix, tokenizer: Path, output: Path, seed: int = 101
+    keys: Keys,
+    matrix: csr_matrix,
+    tokenizer: Path,
+    output: Path,
+    seed: int = 101,
+    *,
+    preset: str = "mini",
 ) -> None:
-    config = QuijoteXConfig.mini_final()
+    config = PRESETS[preset]()
     generator = torch.Generator().manual_seed(seed)
     embeddings = spectral_rows(matrix, config.d_ch // 2, seed)
     canonical_ids = tokenizer_tables(tokenizer)[0]
@@ -217,20 +224,22 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("shard", type=Path)
     parser.add_argument("tokenizer", type=Path)
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("artifacts/quijote_x/ppmi_svd_mini.safetensors"),
-    )
+    parser.add_argument("--preset", choices=PRESETS, default="mini")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    args.output.parent.mkdir(exist_ok=True, parents=True)
-    with TemporaryDirectory(dir=args.output.parent) as tmp:
+    output = args.output or Path(
+        f"artifacts/quijote_x/ppmi_svd_{args.preset}.safetensors"
+    )
+    output.parent.mkdir(exist_ok=True, parents=True)
+    with TemporaryDirectory(dir=output.parent) as tmp:
         folder = Path(tmp)
         partition(args.shard, folder)
         contexts = top_contexts(folder, 500_000)
         matrix = positive_pmi(count_matrix(folder, contexts))
     print(f"PPMI {matrix.shape}, {matrix.nnz:,} positive entries", flush=True)
-    save_initialization(contexts[:, 0], matrix, args.tokenizer, args.output)
+    save_initialization(
+        contexts[:, 0], matrix, args.tokenizer, output, preset=args.preset
+    )
 
 
 if __name__ == "__main__":

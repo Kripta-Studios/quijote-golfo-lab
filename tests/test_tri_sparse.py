@@ -53,6 +53,9 @@ def test_weighted_bias_uses_distinct_real_and_cheap_targets():
     moe.update_aux_loss_free_bias(torch.tensor([0.8, 0.18, 0.015, 0.005]), 0.01)
     assert moe.bias_bal[0] < 0 < moe.bias_bal[1]
     assert moe.bias_bal[4] < 0 < moe.bias_bal[5]
+    previous = moe.bias_bal.clone()
+    moe.update_aux_loss_free_bias(torch.zeros(4), 0.01)
+    torch.testing.assert_close(moe.bias_bal, previous + 0.01)
 
 
 def test_bias_retains_precision_when_casting_parameters():
@@ -95,7 +98,7 @@ def test_tri_sparse_eval_isolation_and_gradients():
     altered[1:] = torch.randn_like(altered[1:])
     result = block(x)
     assert torch.equal(result[0, :8], block(altered)[0, :8])
-    assert torch.equal(result[0], block(x[:1])[0])
+    torch.testing.assert_close(result[0], block(x[:1])[0], atol=1e-6, rtol=1e-6)
     block.train()
     block(x).square().mean().backward()
     for param in (

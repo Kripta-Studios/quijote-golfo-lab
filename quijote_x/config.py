@@ -6,6 +6,8 @@ from typing import Self
 
 from transformers import PretrainedConfig
 
+DEFAULT_RMS_NORM_EPS = 1e-6
+
 
 class QuijoteXConfig(PretrainedConfig):
     model_type = "quijote_x"
@@ -38,7 +40,7 @@ class QuijoteXConfig(PretrainedConfig):
         bilinear_rank: int = 32,
         ple_dim: int = 32,
         rope_theta: float = 10000.0,
-        rms_norm_eps: float = 1e-6,
+        rms_norm_eps: float = DEFAULT_RMS_NORM_EPS,
         use_grouped_mm: bool = True,
         use_ultramem: bool = True,
         use_chorus: bool = True,

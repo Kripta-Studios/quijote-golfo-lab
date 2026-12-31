@@ -29,8 +29,8 @@ class QuijoteXLayer(nn.Module):
         super().__init__()
         d = config.hidden_size
         experts = config.expert_counts[layer_idx]
-        self.attn_port = CleanCLBSublayer(d, 0)
-        self.ffn_port = CleanCLBSublayer(d, 1)
+        self.attn_port = CleanCLBSublayer(d, 0, eps=config.rms_norm_eps)
+        self.ffn_port = CleanCLBSublayer(d, 1, eps=config.rms_norm_eps)
         self.attention = HybridAttention(config, layer_idx)
         self.ple = (
             nn.Embedding(config.vocab_size, config.ple_dim) if layer_idx else None
@@ -104,7 +104,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         self.layers = nn.ModuleList(
             QuijoteXLayer(config, i) for i in range(config.num_hidden_layers)
         )
-        self.readout = ReadoutSkip(d)
+        self.readout = ReadoutSkip(d, eps=config.rms_norm_eps)
         self.lm_head = nn.Linear(d, config.vocab_size, bias=False)
         self.gradient_checkpointing = False
         self.checkpoint_layers: frozenset[int] | None = None
@@ -126,7 +126,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         groups = {k: [] for k in ("G1", "G2", "G3a", "G3b", "G4a", "G4b", "G4c")}
         dense = {m.weight for m in self.modules() if isinstance(m, nn.Linear)}
         for name, p in self.named_parameters():
-            if name in {"emb.weight", "lm_head.weight"}:
+            if name in {"emb.weight", "lm_head.weight"} or name.endswith(".ple.weight"):
                 tag = "G3a"
             elif name.startswith("chorus."):
                 tag = "G4c"
@@ -148,6 +148,10 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
                         "ultramem",
                         "router",
                         "moe_bias",
+                        "memory.keys",
+                        "memory.values",
+                        "ple.weight",
+                        "experts.",
                     )
                 ), name
                 tag = "G3b"

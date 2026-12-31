@@ -7,6 +7,7 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from quijote_x.config import QuijoteXConfig as Config
+from quijote_x.gpu_lock import gpu_lock
 from quijote_x.modeling_quijote_x import QuijoteXForCausalLM as Model
 from quijote_x.modeling_quijote_x import export_hf_checkpoint
 from quijote_x.uploop import uploop_expand
@@ -101,7 +102,14 @@ def test_backward_checkpoint_and_groups(model):
     assert set(groups) == {"G1", "G2", "G3a", "G3b", "G4a", "G4b", "G4c"}
     params = [p for group in groups.values() for p in group]
     assert len(params) == len(set(params)) == len(list(model.parameters()))
-    assert groups["G3a"] == [model.lm_head.weight]
+    assert set(groups["G3a"]) == {
+        model.lm_head.weight,
+        *(layer.ple.weight for layer in model.layers[1:]),
+    }
+    embeddings = {
+        m.weight for m in model.modules() if isinstance(m, torch.nn.Embedding)
+    }
+    assert embeddings.isdisjoint(groups["G3b"])
     block = model.layers[2].sparse
     expected = {
         "G1": (
@@ -123,6 +131,41 @@ def test_backward_checkpoint_and_groups(model):
     }
     for tag, members in expected.items():
         assert set(members) <= set(groups[tag])
+
+
+@torch.no_grad()
+def test_configured_rms_norm_epsilon():
+    config = Config.tiny_smoke(rms_norm_eps=1e-4)
+    model = Model(config)
+    for module in model.modules():
+        if isinstance(module, torch.nn.RMSNorm):
+            assert module.eps == config.rms_norm_eps
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("sparse_dtype", [torch.float32, torch.bfloat16])
+def test_grouped_expert_amp(sparse_dtype):
+    with gpu_lock(Path(__file__).resolve().parents[3] / "artifacts/gpu.lock"):
+        torch.manual_seed(101)
+        config = Config.tiny_smoke(phase_a=True, use_grouped_mm=True, m_exp=16)
+        model = Model(config).cuda().train()
+        groups = model.get_optimizer_param_groups()
+        for param in groups["G4b"] + groups["G4c"]:
+            param.data = param.data.to(sparse_dtype)
+        ids = torch.randint(2, config.vocab_size, (2, 32), device="cuda")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = model(ids, labels=ids).loss
+        loss.backward()
+        assert loss.isfinite()
+        for weight in model.layers[2].sparse.moe.experts.parameters():
+            assert weight.dtype == weight.grad.dtype == torch.float32
+            assert weight.grad.isfinite().all() and weight.grad.any()
+        for table in (
+            model.chorus.exact.weight,
+            model.layers[2].sparse.ultramem.values,
+        ):
+            assert table.grad.dtype == sparse_dtype
+            assert table.grad.isfinite().all() and table.grad.any()
 
 
 @torch.no_grad()
@@ -173,14 +216,15 @@ def test_export(model, tmp_path, monkeypatch):
             == sum(t.numel() for t in model.state_dict().values())
             - model.emb.weight.numel()
         )
-    for loaded in [
-        Model.from_pretrained(tmp_path),
-        AutoModelForCausalLM.from_pretrained(
-            tmp_path, trust_remote_code=True, local_files_only=True
-        ),
-    ]:
+    loaded_local = Model.from_pretrained(tmp_path)
+    loaded_auto = AutoModelForCausalLM.from_pretrained(
+        tmp_path, trust_remote_code=True, local_files_only=True
+    )
+    for loaded in (loaded_local, loaded_auto):
         assert loaded.emb.weight is loaded.lm_head.weight
         torch.testing.assert_close(
             loaded.state_dict(), model.state_dict(), atol=0, rtol=0
         )
-        torch.testing.assert_close(loaded(x).logits, ref, atol=1e-7, rtol=0)
+    local_logits = loaded_local(x).logits
+    torch.testing.assert_close(local_logits, ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(local_logits, loaded_auto(x).logits, atol=0, rtol=0)

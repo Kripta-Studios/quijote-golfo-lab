@@ -1,11 +1,12 @@
 {
   "torch": "2.11.0+cu128",
+  "device": "cpu",
   "context": 1000,
   "batch": 1,
   "seed": 101,
   "backend": "SDPBackend.MATH",
   "use_grouped_mm": false,
-  "method": "CPU FP32 module-wise forward + backward, synthetic inputs, train mode. Full-shape Chorus lookup on meta. No checkpoint recompute. 6ND counts dense projections, product keys/core and dispatched expert matrices. Measured routing comes from random initialization. Target projects only the expert GEMM term to 85% real routes. All-real assumes zero cheap routes. Auxiliary 0.8% is a budget estimate, shown separately from base totals.",
+  "method": "FP32 module-wise forward + backward, synthetic inputs, train mode. Full-shape Chorus lookup on meta. No checkpoint recompute. 6ND counts dense projections, product keys/core and dispatched expert matrices. Measured routing comes from random initialization. Target projects only the expert GEMM term to 85% real routes. All-real assumes zero cheap routes. Auxiliary 0.8% is a budget estimate, shown separately from base totals.",
   "phase_a_token_fraction": 0.25,
   "mini": {
     "tokens": 915000000,
@@ -17,8 +18,8 @@
       "parameter_groups": {
         "G1": 19390464,
         "G2": 239075328,
-        "G3a": 8388608,
-        "G3b": 5921978,
+        "G3a": 14155776,
+        "G3b": 154810,
         "G4a": 663552,
         "G4b": 503644160,
         "G4c": 369098752
@@ -118,8 +119,8 @@
       "parameter_groups": {
         "G1": 29745152,
         "G2": 452984832,
-        "G3a": 8388608,
-        "G3b": 10199358,
+        "G3a": 18350080,
+        "G3b": 237886,
         "G4a": 1253376,
         "G4b": 906559488,
         "G4c": 369098752
@@ -311,8 +312,8 @@
       "parameter_groups": {
         "G1": 35008512,
         "G2": 581959680,
-        "G3a": 10485760,
-        "G3b": 8098298,
+        "G3a": 18350080,
+        "G3b": 233978,
         "G4a": 1587200,
         "G4b": 2643099648,
         "G4c": 1107296256
@@ -432,8 +433,8 @@
       "parameter_groups": {
         "G1": 49426432,
         "G2": 998768640,
-        "G3a": 10485760,
-        "G3b": 12390526,
+        "G3a": 22544384,
+        "G3b": 331902,
         "G4a": 2713600,
         "G4b": 4153442304,
         "G4c": 1107296256

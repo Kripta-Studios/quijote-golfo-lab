@@ -127,7 +127,7 @@ def audit_phase(
             del layer, y, v
 
         state = h.mean(2).requires_grad_()
-        readout = ReadoutSkip(d)
+        readout = ReadoutSkip(d, eps=config.rms_norm_eps)
         bilinear = BilinearEngramToLogits(config)
         with counter:
             output = readout(state, state, state, state)
@@ -183,7 +183,9 @@ def integrate(phase_a: float, phase_b: float, tokens: int, limit: int) -> dict:
 
 
 def run_audit(cuda: bool) -> None:
-    output = Path("artifacts/quijote_x/flops_audit_report.json")
+    output = Path("artifacts/quijote_x") / (
+        "flops_audit_report.json" if cuda else "flops_cpu.json"
+    )
     output.parent.mkdir(exist_ok=True, parents=True)
     report = {
         "torch": torch.__version__,
