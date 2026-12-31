@@ -1,4 +1,4 @@
-"""Inference-only FP32 mask and log-softmax. NVRTC needs no sidecar binary."""
+"""Inference-only FP32 kernels. NVRTC needs no sidecar binary."""
 
 from collections.abc import Callable
 from functools import cache
@@ -24,6 +24,31 @@ __device__ float reduce(float x) {
         x = MAX ? fmaxf(x, y) : (x + y);
     }
     return x;
+}
+
+extern "C" __global__ void morph(
+    const float *base, const unsigned char *masks, const unsigned char *opened,
+    const int *tokens, const float *mass, const float *scale, float *out
+) {
+    const size_t row = blockIdx.x;
+    base += row * 16384;
+    out += row * 16384;
+    masks += opened[row] ? 16384 : 0;
+    float sum = 0.f;
+    #pragma unroll 8
+    for (int i = threadIdx.x; i < 16384; i += THREADS) {
+        float p = base[i];
+        bool inside = masks[i];
+        if (inside) sum += p;
+        out[i] = inside ? p * scale[row] : p;
+    }
+    float weight = reduce<false>(sum);
+    if (threadIdx.x < 8) {
+        size_t j = row * 8 + threadIdx.x;
+        int token = tokens[j];
+        if (mass[j] > 0.f && unsigned(token) < 16384 && masks[token])
+            out[token] += weight * mass[j];
+    }
 }
 
 extern "C" __global__ void dfa(
@@ -86,15 +111,44 @@ _THREADS = 256
 
 
 @cache
-def _kernel(device: torch.device) -> Callable[..., None] | None:
+def _kernel(device: torch.device, name: str = "dfa") -> Callable[..., None] | None:
     try:
         with torch.cuda.device(device):
             return torch.cuda._compile_kernel(
-                f"#define THREADS {_THREADS}\n" + _SOURCE, "dfa"
+                f"#define THREADS {_THREADS}\n" + _SOURCE, name
             )
     except (OSError, RuntimeError, ImportError):
         # PyTorch wheels can run without the CUDA toolkit needed by NVRTC.
         return None
+
+
+def apply_morph(
+    base: Tensor,
+    masks: Tensor,
+    opened: Tensor,
+    tokens: Tensor,
+    mass: Tensor,
+    scale: Tensor,
+) -> Tensor | None:
+    """Scale and sum only continuation columns in a single pass over FP32 probabilities."""
+    if not base.is_contiguous() or not hasattr(torch.cuda, "_compile_kernel"):
+        return None
+    kernel = _kernel(base.device, "morph")
+    if kernel is None:
+        return None
+    out = torch.empty_like(base)
+    if base.numel():
+        with torch.cuda.device(base.device):
+            tables = [
+                t.contiguous().to(base.device)
+                for t in (masks, opened, tokens, mass, scale)
+            ]
+            kernel(
+                grid=(len(base), 1, 1),
+                block=(_THREADS, 1, 1),
+                args=[base, *tables, out],
+            )
+    return out
 
 
 def apply_mask(

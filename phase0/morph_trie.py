@@ -125,9 +125,8 @@ class MorphSuffixTrie(CPUIndex):
             device="cpu",
             dtype=torch.bool,
         )
-        self._columns = [
-            mask.nonzero().flatten() for mask in (self.continuation_mask, self._tails)
-        ]
+        self._masks = torch.stack((self.continuation_mask, self._tails))
+        self._columns = [mask.nonzero().flatten() for mask in self._masks]
 
     def _starts_letter(self, raw: bytes) -> bool:
         if not raw or 128 <= raw[0] < 194 or raw[0] >= 245:
@@ -294,17 +293,21 @@ class MorphSuffixTrie(CPUIndex):
         tokens, mass, scale, pending = self._query(input_ids)
         device = base_probs.device
         p = base_probs.float().reshape(-1, VOCAB_SIZE)
-        output = p.clone()
-        tokens = tokens.view(-1, _K).long()
+        tokens = tokens.view(-1, _K)
         mass = mass.view(-1, _K)
         scale = scale.view(-1, 1)
         opened = pending.flatten() != 0
         # Short byte suffixes can match both complete and unfinished codepoints.
-        allowed = torch.where(
-            opened[:, None], self._tails[tokens], self.continuation_mask[tokens]
-        )
+        allowed = self._masks[opened.int()[:, None], tokens]
         scale = scale + mass.masked_fill(allowed, 0).sum(-1, keepdim=True)
         mass = mass.masked_fill(~allowed, 0)
+        if p.is_cuda and not p.requires_grad:
+            from ._cuda import apply_morph
+
+            fused = apply_morph(p, self._masks, opened, tokens, mass, scale)
+            if fused is not None:
+                return fused.view_as(base_probs)
+        output = p.clone()
         for is_open, columns in enumerate(self._columns):
             rows = ((opened == is_open) & (scale[:, 0] < 1)).nonzero().flatten()
             if not rows.numel():
@@ -314,6 +317,6 @@ class MorphSuffixTrie(CPUIndex):
             inside = p[r[:, None], col]
             weight = inside.sum(-1, keepdim=True)
             output[r[:, None], col] = inside * scale[rows].to(device)
-            choices = tokens[rows].to(device)
+            choices = tokens[rows].to(device, dtype=torch.long)
             output[r[:, None], choices] += weight * mass[rows].to(device)
         return output.view_as(base_probs)
