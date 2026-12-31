@@ -1,0 +1,639 @@
+{
+  "torch": "2.11.0+cu128",
+  "device": "cpu",
+  "context": 1000,
+  "batch": 1,
+  "seed": 101,
+  "backend": "SDPBackend.MATH",
+  "use_grouped_mm": false,
+  "method": "FP32 module-wise forward + backward, synthetic inputs, train mode. Full-shape Chorus lookup on meta. No checkpoint recompute. 6ND counts dense projections, product keys/core and dispatched expert matrices. Measured routing comes from random initialization. Target projects only the expert GEMM term to 85% real routes. All-real assumes zero cheap routes. Auxiliary 0.8% is a budget estimate, shown separately from base totals.",
+  "phase_a_token_fraction": 0.25,
+  "mini": {
+    "tokens": 915000000,
+    "limit": 298900000000000000,
+    "final_parameter_delta_vs_docs": -223954,
+    "phase_a": {
+      "parameters": 1146182842,
+      "serialized_elements": 1146530828,
+      "parameter_groups": {
+        "G1": 19390464,
+        "G2": 239075328,
+        "G3a": 14155776,
+        "G3b": 154810,
+        "G4a": 663552,
+        "G4b": 503644160,
+        "G4c": 369098752
+      },
+      "dense_active": 28770344,
+      "sparse_layers": 10,
+      "real_pairs": 74184,
+      "measured_real_k": 7.4184,
+      "target_real_k": 6.8,
+      "measured_six_nd_per_token": 216377567.616,
+      "target_six_nd_per_token": 212730096.0,
+      "fcm_flops": 237081354240,
+      "measured_fcm_per_token": 237081354.24,
+      "target_fcm_per_token": 233433882.624,
+      "all_real_fcm_per_token": 240511770.624,
+      "pairs_by_layer": [
+        0,
+        0,
+        7128,
+        7140,
+        7155,
+        7100,
+        7543,
+        7543,
+        7495,
+        7710,
+        7662,
+        7708
+      ],
+      "ops": {
+        "chorus_lookup": {},
+        "injector_0": {
+          "aten.mm": 1277952000
+        },
+        "layer_0": {
+          "aten.mm": 15728640000,
+          "aten.bmm": 891813888
+        },
+        "layer_1": {
+          "aten.mm": 15826944000,
+          "aten.bmm": 891813888
+        },
+        "layer_2": {
+          "aten.mm": 12193001472,
+          "aten.bmm": 1137573888
+        },
+        "layer_3": {
+          "aten.mm": 12200079360,
+          "aten.bmm": 3511418880
+        },
+        "injector_4": {
+          "aten.mm": 1277952000
+        },
+        "layer_4": {
+          "aten.mm": 12208926720,
+          "aten.bmm": 1137573888
+        },
+        "layer_5": {
+          "aten.mm": 12176486400,
+          "aten.bmm": 3511418880
+        },
+        "layer_6": {
+          "aten.mm": 12634386432,
+          "aten.bmm": 1137573888
+        },
+        "layer_7": {
+          "aten.mm": 12634386432,
+          "aten.bmm": 1137573888
+        },
+        "layer_8": {
+          "aten.mm": 12606074880,
+          "aten.bmm": 3511418880
+        },
+        "injector_9": {
+          "aten.mm": 1277952000
+        },
+        "layer_9": {
+          "aten.mm": 12929495040,
+          "aten.bmm": 1137573888
+        },
+        "layer_10": {
+          "aten.mm": 12901183488,
+          "aten.bmm": 1137573888
+        },
+        "layer_11": {
+          "aten.mm": 12928315392,
+          "aten.bmm": 3511418880
+        },
+        "readout_and_heads": {
+          "aten.mm": 53624832000
+        }
+      }
+    },
+    "phase_b": {
+      "parameters": 1778229566,
+      "serialized_elements": 1778580896,
+      "parameter_groups": {
+        "G1": 29745152,
+        "G2": 452984832,
+        "G3a": 18350080,
+        "G3b": 237886,
+        "G4a": 1253376,
+        "G4b": 906559488,
+        "G4c": 369098752
+      },
+      "dense_active": 39977032,
+      "sparse_layers": 18,
+      "real_pairs": 133704,
+      "measured_real_k": 7.428,
+      "target_real_k": 6.8,
+      "measured_six_nd_per_token": 318724020.096,
+      "target_six_nd_per_token": 312056649.6,
+      "fcm_flops": 351715319808,
+      "measured_fcm_per_token": 351715319.808,
+      "target_fcm_per_token": 345047949.312,
+      "all_real_fcm_per_token": 357788147.712,
+      "pairs_by_layer": [
+        0,
+        0,
+        7128,
+        7140,
+        7081,
+        7172,
+        7016,
+        7129,
+        7478,
+        7518,
+        7525,
+        7496,
+        7520,
+        7475,
+        7628,
+        7669,
+        7688,
+        7705,
+        7654,
+        7682
+      ],
+      "ops": {
+        "chorus_lookup": {},
+        "injector_0": {
+          "aten.mm": 1277952000
+        },
+        "layer_0": {
+          "aten.mm": 15728640000,
+          "aten.bmm": 891813888
+        },
+        "layer_1": {
+          "aten.mm": 15826944000,
+          "aten.bmm": 891813888
+        },
+        "layer_2": {
+          "aten.mm": 12193001472,
+          "aten.bmm": 1137573888
+        },
+        "layer_3": {
+          "aten.mm": 12200079360,
+          "aten.bmm": 3511418880
+        },
+        "layer_4": {
+          "aten.mm": 12165279744,
+          "aten.bmm": 1137573888
+        },
+        "injector_5": {
+          "aten.mm": 1277952000
+        },
+        "layer_5": {
+          "aten.mm": 12218953728,
+          "aten.bmm": 1137573888
+        },
+        "layer_6": {
+          "aten.mm": 12126941184,
+          "aten.bmm": 3511418880
+        },
+        "layer_7": {
+          "aten.mm": 12193591296,
+          "aten.bmm": 1137573888
+        },
+        "layer_8": {
+          "aten.mm": 12596047872,
+          "aten.bmm": 1137573888
+        },
+        "layer_9": {
+          "aten.mm": 12619640832,
+          "aten.bmm": 1137573888
+        },
+        "layer_10": {
+          "aten.mm": 12623769600,
+          "aten.bmm": 1137573888
+        },
+        "layer_11": {
+          "aten.mm": 12606664704,
+          "aten.bmm": 3511418880
+        },
+        "layer_12": {
+          "aten.mm": 12620820480,
+          "aten.bmm": 1137573888
+        },
+        "layer_13": {
+          "aten.mm": 12594278400,
+          "aten.bmm": 1137573888
+        },
+        "injector_14": {
+          "aten.mm": 1277952000
+        },
+        "layer_14": {
+          "aten.mm": 12881129472,
+          "aten.bmm": 1137573888
+        },
+        "layer_15": {
+          "aten.mm": 12905312256,
+          "aten.bmm": 3511418880
+        },
+        "layer_16": {
+          "aten.mm": 12916518912,
+          "aten.bmm": 1137573888
+        },
+        "layer_17": {
+          "aten.mm": 12926545920,
+          "aten.bmm": 3511418880
+        },
+        "layer_18": {
+          "aten.mm": 12896464896,
+          "aten.bmm": 1137573888
+        },
+        "layer_19": {
+          "aten.mm": 12912979968,
+          "aten.bmm": 3511418880
+        },
+        "readout_and_heads": {
+          "aten.mm": 53624832000
+        }
+      }
+    },
+    "integrated": {
+      "measured_six_nd": {
+        "per_token": 293137406.976,
+        "base_total": 268220727383040000,
+        "auxiliary_per_token": 2345099.255808,
+        "adjusted_per_token": 295482506.231808,
+        "total": 270366493202104320,
+        "within_limit": true,
+        "max_tokens": 1011565807
+      },
+      "target_six_nd": {
+        "per_token": 287225011.2,
+        "base_total": 262810885248000000,
+        "auxiliary_per_token": 2297800.0896,
+        "adjusted_per_token": 289522811.2896,
+        "total": 264913372329984000,
+        "within_limit": true,
+        "max_tokens": 1032388427
+      },
+      "measured_fcm": {
+        "per_token": 323056828.416,
+        "base_total": 295596998000640000,
+        "auxiliary_per_token": 2584454.627328,
+        "adjusted_per_token": 325641283.043328,
+        "total": 297961773984645120,
+        "within_limit": true,
+        "max_tokens": 917881164
+      },
+      "target_fcm": {
+        "per_token": 317144432.64,
+        "base_total": 290187155865600000,
+        "auxiliary_per_token": 2537155.46112,
+        "adjusted_per_token": 319681588.10112,
+        "total": 292508653112524800,
+        "within_limit": true,
+        "max_tokens": 934992852
+      },
+      "all_real_fcm": {
+        "per_token": 328469053.44,
+        "base_total": 300549183897600000,
+        "auxiliary_per_token": 2627752.42752,
+        "adjusted_per_token": 331096805.86752,
+        "total": 302953577368780800,
+        "within_limit": false,
+        "max_tokens": 902757123
+      }
+    }
+  },
+  "golfo": {
+    "tokens": 2310000000,
+    "limit": 1194000000000000000,
+    "final_parameter_delta_vs_docs": -366282,
+    "phase_a": {
+      "parameters": 4387535354,
+      "serialized_elements": 4387886228,
+      "parameter_groups": {
+        "G1": 35008512,
+        "G2": 581959680,
+        "G3a": 18350080,
+        "G3b": 233978,
+        "G4a": 1587200,
+        "G4b": 2643099648,
+        "G4c": 1107296256
+      },
+      "dense_active": 47769656,
+      "sparse_layers": 14,
+      "real_pairs": 105958,
+      "measured_real_k": 7.568428571428571,
+      "target_real_k": 6.8,
+      "measured_six_nd_per_token": 364738650.24,
+      "target_six_nd_per_token": 356806992.0,
+      "fcm_flops": 395153448960,
+      "measured_fcm_per_token": 395153448.96,
+      "target_fcm_per_token": 387221790.72,
+      "all_real_fcm_per_token": 399608094.72,
+      "pairs_by_layer": [
+        0,
+        0,
+        7445,
+        7340,
+        7387,
+        7283,
+        7350,
+        7339,
+        7698,
+        7674,
+        7678,
+        7659,
+        7783,
+        7749,
+        7789,
+        7784
+      ],
+      "ops": {
+        "chorus_lookup": {},
+        "injector_0": {
+          "aten.mm": 2113536000
+        },
+        "layer_0": {
+          "aten.mm": 23592960000,
+          "aten.bmm": 1114767360
+        },
+        "layer_1": {
+          "aten.mm": 23715840000,
+          "aten.bmm": 1114767360
+        },
+        "layer_2": {
+          "aten.mm": 16703385600,
+          "aten.bmm": 1458831360
+        },
+        "layer_3": {
+          "aten.mm": 16625971200,
+          "aten.bmm": 4426137600
+        },
+        "layer_4": {
+          "aten.mm": 16660623360,
+          "aten.bmm": 1458831360
+        },
+        "layer_5": {
+          "aten.mm": 16583946240,
+          "aten.bmm": 1458831360
+        },
+        "layer_6": {
+          "aten.mm": 16633344000,
+          "aten.bmm": 1458831360
+        },
+        "injector_7": {
+          "aten.mm": 2113536000
+        },
+        "layer_7": {
+          "aten.mm": 16625233920,
+          "aten.bmm": 4426137600
+        },
+        "layer_8": {
+          "aten.mm": 17258557440,
+          "aten.bmm": 1458831360
+        },
+        "layer_9": {
+          "aten.mm": 17240862720,
+          "aten.bmm": 1458831360
+        },
+        "layer_10": {
+          "aten.mm": 17243811840,
+          "aten.bmm": 1458831360
+        },
+        "layer_11": {
+          "aten.mm": 17229803520,
+          "aten.bmm": 4426137600
+        },
+        "injector_12": {
+          "aten.mm": 2113536000
+        },
+        "layer_12": {
+          "aten.mm": 17566986240,
+          "aten.bmm": 1458831360
+        },
+        "layer_13": {
+          "aten.mm": 17541918720,
+          "aten.bmm": 1458831360
+        },
+        "layer_14": {
+          "aten.mm": 17571409920,
+          "aten.bmm": 1458831360
+        },
+        "layer_15": {
+          "aten.mm": 17567723520,
+          "aten.bmm": 4426137600
+        },
+        "readout_and_heads": {
+          "aten.mm": 67928064000
+        }
+      }
+    },
+    "phase_b": {
+      "parameters": 6334523518,
+      "serialized_elements": 6334878952,
+      "parameter_groups": {
+        "G1": 49426432,
+        "G2": 998768640,
+        "G3a": 22544384,
+        "G3b": 331902,
+        "G4a": 2713600,
+        "G4b": 4153442304,
+        "G4c": 1107296256
+      },
+      "dense_active": 63707224,
+      "sparse_layers": 22,
+      "real_pairs": 167397,
+      "measured_real_k": 7.608954545454545,
+      "target_real_k": 6.8,
+      "measured_six_nd_per_token": 505661804.16,
+      "target_six_nd_per_token": 492540432.0,
+      "fcm_flops": 551334666240,
+      "measured_fcm_per_token": 551334666.24,
+      "target_fcm_per_token": 538213294.08,
+      "all_real_fcm_per_token": 557677486.08,
+      "pairs_by_layer": [
+        0,
+        0,
+        7445,
+        7340,
+        7387,
+        7283,
+        7350,
+        7339,
+        7365,
+        7642,
+        7687,
+        7696,
+        7694,
+        7679,
+        7703,
+        7671,
+        7773,
+        7739,
+        7746,
+        7801,
+        7776,
+        7738,
+        7766,
+        7777
+      ],
+      "ops": {
+        "chorus_lookup": {},
+        "injector_0": {
+          "aten.mm": 2113536000
+        },
+        "layer_0": {
+          "aten.mm": 23592960000,
+          "aten.bmm": 1114767360
+        },
+        "layer_1": {
+          "aten.mm": 23715840000,
+          "aten.bmm": 1114767360
+        },
+        "layer_2": {
+          "aten.mm": 16703385600,
+          "aten.bmm": 1458831360
+        },
+        "layer_3": {
+          "aten.mm": 16625971200,
+          "aten.bmm": 4426137600
+        },
+        "layer_4": {
+          "aten.mm": 16660623360,
+          "aten.bmm": 1458831360
+        },
+        "layer_5": {
+          "aten.mm": 16583946240,
+          "aten.bmm": 1458831360
+        },
+        "layer_6": {
+          "aten.mm": 16633344000,
+          "aten.bmm": 1458831360
+        },
+        "injector_7": {
+          "aten.mm": 2113536000
+        },
+        "layer_7": {
+          "aten.mm": 16625233920,
+          "aten.bmm": 4426137600
+        },
+        "layer_8": {
+          "aten.mm": 16644403200,
+          "aten.bmm": 1458831360
+        },
+        "layer_9": {
+          "aten.mm": 17217269760,
+          "aten.bmm": 1458831360
+        },
+        "layer_10": {
+          "aten.mm": 17250447360,
+          "aten.bmm": 1458831360
+        },
+        "layer_11": {
+          "aten.mm": 17257082880,
+          "aten.bmm": 4426137600
+        },
+        "layer_12": {
+          "aten.mm": 17255608320,
+          "aten.bmm": 1458831360
+        },
+        "layer_13": {
+          "aten.mm": 17244549120,
+          "aten.bmm": 1458831360
+        },
+        "layer_14": {
+          "aten.mm": 17262243840,
+          "aten.bmm": 1458831360
+        },
+        "layer_15": {
+          "aten.mm": 17238650880,
+          "aten.bmm": 4426137600
+        },
+        "injector_16": {
+          "aten.mm": 2113536000
+        },
+        "layer_16": {
+          "aten.mm": 17559613440,
+          "aten.bmm": 1458831360
+        },
+        "layer_17": {
+          "aten.mm": 17534545920,
+          "aten.bmm": 1458831360
+        },
+        "layer_18": {
+          "aten.mm": 17539706880,
+          "aten.bmm": 1458831360
+        },
+        "layer_19": {
+          "aten.mm": 17580257280,
+          "aten.bmm": 4426137600
+        },
+        "layer_20": {
+          "aten.mm": 17561825280,
+          "aten.bmm": 1458831360
+        },
+        "layer_21": {
+          "aten.mm": 17533808640,
+          "aten.bmm": 1458831360
+        },
+        "layer_22": {
+          "aten.mm": 17554452480,
+          "aten.bmm": 1458831360
+        },
+        "layer_23": {
+          "aten.mm": 17562562560,
+          "aten.bmm": 4426137600
+        },
+        "readout_and_heads": {
+          "aten.mm": 67928064000
+        }
+      }
+    },
+    "integrated": {
+      "measured_six_nd": {
+        "per_token": 470431015.68,
+        "base_total": 1086695646220800000,
+        "auxiliary_per_token": 3763448.12544,
+        "adjusted_per_token": 474194463.80544,
+        "total": 1095389211390566400,
+        "within_limit": true,
+        "max_tokens": 2517954322
+      },
+      "target_six_nd": {
+        "per_token": 458607072.0,
+        "base_total": 1059382336320000000,
+        "auxiliary_per_token": 3668856.576,
+        "adjusted_per_token": 462275928.576,
+        "total": 1067857395010560000,
+        "within_limit": true,
+        "max_tokens": 2582872968
+      },
+      "measured_fcm": {
+        "per_token": 512289361.92,
+        "base_total": 1183388426035200000,
+        "auxiliary_per_token": 4098314.89536,
+        "adjusted_per_token": 516387676.81536,
+        "total": 1192855533443481600,
+        "within_limit": true,
+        "max_tokens": 2312216293
+      },
+      "target_fcm": {
+        "per_token": 500465418.24,
+        "base_total": 1156075116134400000,
+        "auxiliary_per_token": 4003723.34592,
+        "adjusted_per_token": 504469141.58592,
+        "total": 1165323717063475200,
+        "within_limit": true,
+        "max_tokens": 2366844473
+      },
+      "all_real_fcm": {
+        "per_token": 518160138.24,
+        "base_total": 1196949919334400000,
+        "auxiliary_per_token": 4145281.10592,
+        "adjusted_per_token": 522305419.34592,
+        "total": 1206525518689075200,
+        "within_limit": false,
+        "max_tokens": 2286018784
+      }
+    }
+  }
+}

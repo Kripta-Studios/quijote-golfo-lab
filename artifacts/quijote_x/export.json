@@ -1,0 +1,12 @@
+{
+  "serialized_elements": 1778580896,
+  "max_abs_diff": 0.0,
+  "parameters": 1778229566,
+  "dtype": "torch.bfloat16",
+  "shards": 2,
+  "canonical_classes": 12503,
+  "auto_map": {
+    "AutoConfig": "config.QuijoteXConfig",
+    "AutoModelForCausalLM": "modeling_quijote_x.QuijoteXForCausalLM"
+  }
+}

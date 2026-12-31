@@ -1,0 +1,9 @@
+ts	phase	decision	why	evidence	result
+2026-12-31T23:27:38.2252224+01:00	frame	Align Phase A taps with retained final layers	Nonzero readout and skip weights must survive growth	docs/02_QUIJOTE_X_ARCHITECTURE_AND_FLOPS.md	open
+2026-12-31T23:45:06.9231855+01:00	layout	Use a distinct PLE lookup in every layer after L0	A shared lookup left a 9,661,138 parameter gap for Mini	quijote_x/modeling_quijote_x.py	Final Mini gap 223,954
+2026-12-31T23:45:06.9414695+01:00	sparse	Use transposed fixed-size GEMMs in evaluation	Variable routing changed FP32 rounding when future tokens changed	tests/test_tri_sparse.py	Zero observed difference
+2026-12-31T23:45:06.9473730+01:00	cuda	Compute only BF16 sample-weight gradients in 512-row chunks	PyTorch 2.11 CUDA lacks the corresponding embedding_bag kernel	tests/test_tri_sparse.py	Reference gradients and all four training batches passed
+2026-12-31T23:45:06.9527096+01:00	growth	Offload Chorus and six Phase A blocks for Golfo	The complete BF16 model leaves too little room for activations	artifacts/quijote_x/golfo_growth.json	Zero logit change for both growth schedules
+2026-12-31T23:45:06.9580716+01:00	export	Use moe_top_k in serialized model configuration	Transformers reserved top_k for text generation	artifacts/quijote_x/export.json	Two shards reloaded with identical BF16 logits
+2026-12-31T23:45:06.9630993+01:00	audit	Track all-real routing separately	The router target does not cap actual real dispatches	artifacts/quijote_x/flops_cpu.json	8 real routes exceeds both budgets
+2026-12-31T23:50:06.1764720+01:00	verification	Check CUDA and CPU counters at the same dispatch rate	Separate random routing from arithmetic differences	artifacts/quijote_x/flops_audit_report.json	All four projections agree exactly at 6.8 real routes
