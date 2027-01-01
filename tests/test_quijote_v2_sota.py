@@ -69,3 +69,53 @@ def test_segmented_closing_eos_and_sink() -> None:
     assert model.layers[0].attention.attn_sink in set(
         model.get_optimizer_param_groups()["G3b_nodecay"]
     )
+
+
+def test_mhc_gates_growth_and_adamw() -> None:
+    from quijote_x.uploop import uploop_expand
+    from train.hybrid_optim import build_optimizers
+
+    torch.manual_seed(12)
+    opts = {
+        "clb_mode": "mhc_lite",
+        "use_attn_sink": True,
+        "partial_rotary_factor": 0.5,
+        "rope_theta_swa": 4000.0,
+    }
+    model = Model(Config.tiny_smoke(phase_a=True, **opts)).eval()
+    port = model.layers[0].attn_port
+    h = torch.randn(2, 7, 2, 32)
+    pre, post, p = port.mhc(h)
+    assert (pre == 0.5).all() and (post == 1).all()
+    torch.testing.assert_close(p, torch.full_like(p, 0.982014))
+    with torch.no_grad():
+        port.mhc.weight.normal_()
+        model.readout.eta.uniform_()
+    pre, post, p = port.mhc(h)
+    assert (pre >= 0).all() and (post >= 0).all()
+    mat = torch.stack((torch.cat((p, 1 - p), -1), torch.cat((1 - p, p), -1)), -2)
+    assert (mat.sum(-2) == 1).all() and (mat.sum(-1) == 1).all()
+    torch.testing.assert_close(port.write(h, torch.zeros_like(h[:, :, 0])), mat @ h)
+    ids = torch.randint(2, 96, (2, 17))
+    before = model(ids).logits.detach()
+    model, added = uploop_expand(model, Config.tiny_smoke(**opts))
+    assert torch.equal(before, model(ids).logits)
+    optim = build_optimizers(model, 10)
+    adam = optim["G3b_nodecay"]
+    assert isinstance(adam, torch.optim.AdamW)
+    params = {
+        p for g in adam.param_groups for p in g["params"] if g["weight_decay"] == 0
+    }
+    assert {
+        p
+        for name, p in model.named_parameters()
+        if ".mhc." in name or name.endswith("attn_sink")
+    } <= params
+    model.train()
+    model(ids, labels=ids).loss.backward()
+    assert port.mhc.weight.grad.abs().sum() > 0
+    assert any(
+        p.grad.abs() > 0
+        for name, p in model.named_parameters()
+        if name in added and name.endswith(".growth")
+    )

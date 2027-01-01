@@ -23,6 +23,8 @@ def dense_group(name: str) -> str:
     """Assign dense parameters outside the matrix and embedding optimizers."""
     _, _, leaf = name.rpartition(".")
     parent = name.split(".")[-2] if "." in name else ""
+    if parent == "mhc":
+        return "G3b_nodecay"
     if leaf == "a":
         return "G3c_port_a"
     if leaf in ("bias", "beta", "attn_sink") or (
@@ -56,8 +58,12 @@ class QuijoteXLayer(nn.Module):
         super().__init__()
         d = config.hidden_size
         experts = config.expert_counts[layer_idx]
-        self.attn_port = CleanCLBSublayer(d, 0, eps=config.rms_norm_eps)
-        self.ffn_port = CleanCLBSublayer(d, 1, eps=config.rms_norm_eps)
+        self.attn_port = CleanCLBSublayer(
+            d, 0, eps=config.rms_norm_eps, mode=config.clb_mode
+        )
+        self.ffn_port = CleanCLBSublayer(
+            d, 1, eps=config.rms_norm_eps, mode=config.clb_mode
+        )
         self.attention = HybridAttention(config, layer_idx)
         self.ple = (
             nn.Embedding(config.vocab_size, config.ple_dim) if layer_idx else None
@@ -77,16 +83,16 @@ class QuijoteXLayer(nn.Module):
         input_ids: Tensor,
         attention_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        x = self.attn_port.read(h)
+        x, gates = self.attn_port.prepare(h)
         if self.ple_proj is not None:
             x = x + self.ple_proj(self.ple(input_ids))
         y, v0 = self.attention(x, doc_ids, v0, attention_mask)
-        h = self.attn_port.write(h, y)
-        x = self.ffn_port.read(h)
+        h = self.attn_port.write(h, y, gates)
+        x, gates = self.ffn_port.prepare(h)
         y = self.ffn(x)
         if self.sparse is not None:
             y = y + self.sparse(x)
-        return self.ffn_port.write(h, y), v0
+        return self.ffn_port.write(h, y, gates), v0
 
     @contextmanager
     def _recompute(self) -> Iterator[None]:

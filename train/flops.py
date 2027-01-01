@@ -8,7 +8,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
-from quijote_x.blocks import HybridAttention
+from quijote_x.blocks import HybridAttention, MHCLite
 from quijote_x.tri_sparse import ReverseTaperedLatentMoE, UnifiedUltraMemV2
 
 
@@ -24,7 +24,7 @@ class Profile:
         cfg = model.config
         dense = extra = attention = routes = 0
         for layer in model.modules():
-            if isinstance(layer, nn.Linear):
+            if isinstance(layer, (nn.Linear, MHCLite)):
                 dense += layer.weight.numel()
             elif isinstance(layer, UnifiedUltraMemV2):
                 k = min(layer.side, layer.top_m)

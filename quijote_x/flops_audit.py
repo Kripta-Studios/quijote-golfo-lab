@@ -21,7 +21,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
-from .blocks import ReadoutSkip
+from .blocks import MHCLite, ReadoutSkip
 from .chorus_engram import BilinearEngramToLogits, ChorusBank, FactorEngramInjector
 from .config import QuijoteXConfig
 from .gpu_lock import find_lab_root, gpu_lock
@@ -53,7 +53,7 @@ def _active_matrices(model: QuijoteXForCausalLM) -> int:
     """One use of each dense projection and product key per token."""
     active = 0
     for module in model.modules():
-        if isinstance(module, nn.Linear):
+        if isinstance(module, (nn.Linear, MHCLite)):
             active += module.weight.numel()
         elif isinstance(module, UnifiedUltraMemV2):
             active += (

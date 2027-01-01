@@ -44,6 +44,7 @@ class QuijoteXConfig(PretrainedConfig):
         partial_rotary_factor: float = 1.0,
         use_attn_sink: bool = False,
         segmented_attn: bool = False,
+        clb_mode: str = "legacy",
         rms_norm_eps: float = DEFAULT_RMS_NORM_EPS,
         use_grouped_mm: bool = True,
         use_ultramem: bool = True,
@@ -97,6 +98,9 @@ class QuijoteXConfig(PretrainedConfig):
         self.partial_rotary_factor = partial_rotary_factor
         self.use_attn_sink = use_attn_sink
         self.segmented_attn = segmented_attn
+        if clb_mode not in ("legacy", "mhc_lite"):
+            raise ValueError("Invalid CLB mode")
+        self.clb_mode = clb_mode
         self.rope_theta = rope_theta
         self.rms_norm_eps = rms_norm_eps
         self.use_grouped_mm = use_grouped_mm

@@ -12,22 +12,76 @@ class RMSNorm(nn.RMSNorm):
         return F.rms_norm(x, self.normalized_shape, self.weight.to(x.dtype), self.eps)
 
 
+Gates = tuple[Tensor, Tensor, Tensor]
+
+
+class MHCLite(nn.Module):
+    """One projection for the two reads, two writes and one identity probability."""
+
+    def __init__(self, d: int, eps: float) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.zeros(5, 2 * d))
+        self.alpha = nn.Parameter(torch.full((3,), 0.01))
+        # The bias is inside the alpha scaling. The initial effective logit is +4.
+        self.bias = nn.Parameter(torch.tensor([0.0, 0.0, 0.0, 0.0, 400.0]))
+        self.growth = nn.Parameter(torch.ones(()))
+
+    def forward(self, h: Tensor) -> Gates:
+        z = F.rms_norm(h.flatten(-2), (self.weight.size(1),), eps=self.eps)
+        logits = F.linear(z, self.weight).float() + self.bias
+        pre, post, res = logits.split((2, 2, 1), -1)
+        return (
+            (self.alpha[0] * pre).sigmoid(),
+            2 * (self.alpha[1] * post).sigmoid(),
+            (self.alpha[2] * res).sigmoid(),
+        )
+
+    def write(self, h: Tensor, y: Tensor, gates: Gates) -> Tensor:
+        _, post, p = gates
+        # A newly inserted port starts at exact identity even for unequal streams.
+        # Use the right derivative at zero so the first backward can open it.
+        magnitude = torch.where(self.growth < 0, -self.growth, self.growth)
+        gain = torch.where(magnitude >= 1, 1.0, magnitude)
+        swap = ((1 - p) * gain).to(h.dtype)
+        a, b = h.unbind(-2)
+        mixed = torch.stack(((1 - swap) * a + swap * b, (1 - swap) * b + swap * a), -2)
+        return mixed + (post * gain).to(h.dtype).unsqueeze(-1) * y.unsqueeze(-2)
+
+
 class CleanCLBSublayer(nn.Module):
     def __init__(
-        self, d: int, stream: int, *, eps: float = DEFAULT_RMS_NORM_EPS
+        self,
+        d: int,
+        stream: int,
+        *,
+        eps: float = DEFAULT_RMS_NORM_EPS,
+        mode: str = "legacy",
     ) -> None:
         super().__init__()
         self.norm = RMSNorm(d, eps=eps)
+        self.mhc = MHCLite(d, eps) if mode == "mhc_lite" else None
+        if self.mhc is not None:
+            return
         self.read_logits = nn.Parameter(torch.zeros(2))
         self.a = nn.Parameter(torch.zeros(()))
         self.beta = nn.Parameter(torch.tensor([1.0 - stream, float(stream)]))
 
-    def read(self, h: Tensor) -> Tensor:
+    def prepare(self, h: Tensor) -> tuple[Tensor, Gates | None]:
+        gates = self.mhc(h) if self.mhc is not None else None
+        return self.read(h, gates), gates
+
+    def read(self, h: Tensor, gates: Gates | None = None) -> Tensor:
+        if self.mhc is not None:
+            pre, _, _ = self.mhc(h) if gates is None else gates
+            return self.norm((pre.to(h.dtype).unsqueeze(-1) * h).sum(-2))
         w0, w1 = self.read_logits.softmax(0).unbind()
         h0, h1 = h.unbind(-2)
         return self.norm(w0 * h0 + w1 * h1)
 
-    def write(self, h: Tensor, y: Tensor) -> Tensor:
+    def write(self, h: Tensor, y: Tensor, gates: Gates | None = None) -> Tensor:
+        if self.mhc is not None:
+            return self.mhc.write(h, y, self.mhc(h) if gates is None else gates)
         h0, h1 = h.unbind(-2)
         a = self.a.float() if h.dtype in (torch.float16, torch.bfloat16) else self.a
         square = a.square()
