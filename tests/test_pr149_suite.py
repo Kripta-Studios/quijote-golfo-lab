@@ -283,3 +283,30 @@ def test_failed_gate_prevents_official_run(tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="Strict gate failed"):
         benchmark.evaluate_checkpoint(tmp_path, tmp_path, 0, 8)
+
+
+def test_gate_stages_isolated_files_only_after_lock_wait(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from phase0 import benchmark
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    output = tmp_path / "verification.json"
+
+    @contextmanager
+    def wait_for_gpu():
+        # A long wait must leave no temporary links exposed to cleanup.
+        assert list(tmp_path.iterdir()) == [model]
+        yield
+
+    def verify(args, *, env, cwd, check):
+        assert (Path(cwd) / "ck_100" / "config.json").samefile(model / "config.json")
+        output.write_text('{"passed": true}')
+
+    monkeypatch.setattr(benchmark, "gpu_lock", wait_for_gpu)
+    monkeypatch.setattr(benchmark.subprocess, "run", verify)
+    benchmark.gate(model, output)
+    assert set(tmp_path.iterdir()) == {model, output}

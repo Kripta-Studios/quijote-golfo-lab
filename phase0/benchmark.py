@@ -43,7 +43,7 @@ def export(anchor: str, stage: int) -> Path:
 
 
 def gate(model: Path, output: Path) -> None:
-    with tempfile.TemporaryDirectory(dir=model.parent) as tmp:
+    with gpu_lock(), tempfile.TemporaryDirectory(dir=model.parent) as tmp:
         isolated = Path(tmp) / "ck_100"
         isolated.mkdir()
         for pattern in ("config.json", "*.safetensors*", "*.py"):
@@ -54,22 +54,21 @@ def gate(model: Path, output: Path) -> None:
             "HF_HUB_OFFLINE": "1",
             "HF_MODULES_CACHE": str(Path(tmp) / "hf"),
         }
-        with gpu_lock():
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-X",
-                    "faulthandler",
-                    Path(__file__).with_name("isolated.py"),
-                    isolated,
-                    REPO / "leaderboard",
-                    output,
-                ],
-                env=env,
-                cwd=tmp,
-                check=True,
-            )
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                Path(__file__).with_name("isolated.py"),
+                isolated,
+                REPO / "leaderboard",
+                output,
+            ],
+            env=env,
+            cwd=tmp,
+            check=True,
+        )
     if not json.loads(output.read_text())["passed"]:
         raise RuntimeError("PR 149 failed")
 
