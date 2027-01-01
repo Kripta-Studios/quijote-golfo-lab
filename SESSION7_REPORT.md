@@ -38,6 +38,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Dense | 16796000 | 9839658995712000 | — | 35128.42 | 7.1177 | 2.5697114 | 2.3920117 | 0 |
 | M0 | 31344000 | 9839641041567800 | 9526999683104768 | 5125.49 | 9.8860 | 1.7593044 | 1.6782989 | 3 |
+| M1 v3 | 29832000 | 9838717801857100 | 9466820137254912 | 4196.49 | 9.5966 | 1.4476221 | 1.3767668 | 0 |
 
 Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
 
@@ -48,6 +49,8 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | Pair | Δ | 95% CI | P(Δ>0) | Excluir top 5 |
 |---|---:|---:|---:|---:|
 | M0 vs Dense | -810.4070 | [-821.3470, -799.8234] | 0.0000 | -814.8754 |
+| M1 v3 vs Dense | -1122.0894 | [-1133.6553, -1110.7446] | 0.0000 | -1121.7183 |
+| M1 v3 vs M0 | -311.6823 | [-320.3981, -304.3243] | 0.0000 | -305.1008 |
 
 ## Validation breakdown
 
@@ -55,13 +58,14 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Dense | 7988284 | 2.250930 | 2.877947 | 2.645880 | 2.822869 | 2.377825 | 2.453358 | 2.399888 |
 | M0 | 7988284 | 1.613722 | 1.856676 | 1.800968 | 1.911433 | 1.679000 | 1.677166 | 1.631290 |
+| M1 v3 | 7988284 | 1.320037 | 1.523172 | 1.500392 | 1.574471 | 1.402329 | 1.268804 | 1.299316 |
 
 Gazette has 15 packed rows. Treat this subset as exploratory.
 
 ## Decisions
 
 - G1 M0 · GO
-- G2 UltraMem + Chorus · pending
+- G2 UltraMem + Chorus · GO
 - G3 HTSS + CPL · pending
 - G4 DistAlign + FM-RHO · pending
 - G5 UpLoop · pending
@@ -74,11 +78,32 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
   "check_m0": false,
   "drop_cpl": false,
   "gates": {
-    "G1": true
+    "G1": true,
+    "G2": true
   },
   "evidence": {
     "entropy": 0.9827783223943263,
-    "dead": 0
+    "dead": 0,
+    "m1_step200": {
+      "loss": 4.738015174865723,
+      "skips": 0,
+      "dead_experts_cnt": 0,
+      "router_norm_H": 0.9845958361101682,
+      "param_abs_max": {
+        "G3a": 0.3297531008720398,
+        "G3b_decay": 1.078224778175354,
+        "G3b_nodecay": 1.2670913934707642,
+        "G3c_port_a": 0.14975334703922272
+      }
+    },
+    "m1_step100_peak_increase_bytes": 1962496,
+    "m1_emergency_steps": [],
+    "m1_skipped_steps": [],
+    "m1_nonfinite": 0,
+    "m1_max_soap_cond": 196761.453125,
+    "m1_final_dead_experts": 0,
+    "m1_final_router_entropy": 0.9973706737363182,
+    "m1_worse_rows": 0
   },
   "parent": "m2",
   "winner": null
