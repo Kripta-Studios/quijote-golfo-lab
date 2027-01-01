@@ -1,3 +1,5 @@
+import os
+
 import pytest
 import torch
 from torch import Tensor
@@ -71,8 +73,22 @@ def _sample():
     return ids, h, z, torch.eye(12) + a @ a.T / 20
 
 
-@pytest.mark.parametrize("momentum", [0.0, 0.77, 0.98])
-def test_chunking_matches_direct_fast_weights(momentum: float):
+@pytest.mark.parametrize(
+    "momentum,device",
+    [
+        (0.0, "cpu"),
+        (0.77, "cpu"),
+        (0.98, "cpu"),
+        pytest.param(
+            0.77,
+            "cuda",
+            marks=pytest.mark.skipif(
+                os.getenv("PHASE0_TEST_CUDA") != "1", reason="Requires the GPU lock"
+            ),
+        ),
+    ],
+)
+def test_chunking_matches_direct_fast_weights(momentum: float, device: str):
     args = _sample()
     options = {
         "gamma_w": 0.98,
@@ -83,9 +99,12 @@ def test_chunking_matches_direct_fast_weights(momentum: float):
         "lambda_rls": 12.0,
         "warmup": 48,
     }
-    expected = _primal(*args, **options)
-    step = ChunkedRLS(chunk_size=1, **options)(*args)
-    chunk = ChunkedRLS(chunk_size=32, **options)(*args)
+    expected = _primal(*args, **options).to(device)
+    inputs = tuple(x.to(device) for x in args)
+    step = ChunkedRLS(chunk_size=1, **options).to(device)(*inputs)
+    model = ChunkedRLS(chunk_size=32, **options).to(device)
+    chunk = model(*inputs)
+    assert torch.equal(chunk, model(*inputs))
     assert (step - expected).abs().max() < 1e-5
     assert (chunk - expected).abs().max() < 1e-5
     assert (chunk - step).abs().max() < 1e-5

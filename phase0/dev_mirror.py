@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import os
 import random
 import re
 from collections import Counter
@@ -13,7 +14,7 @@ from tokenizers import Tokenizer
 from .runtime import ARTIFACTS, ROOT
 
 SHARD = ROOT / "datos/data/train-00000-of-00004.parquet"
-OUT = ARTIFACTS / "phase0/session2"
+OUT = Path(os.environ.get("PHASE0_RUN_DIR", ARTIFACTS / "phase0/session2"))
 LANGS = ("es", "ca", "gl", "eu")
 GAZETTE = re.compile(
     r"\b(?:BOE|DOGC|BOPV|EHAA|DOG|BOG|BOB|DOGV|BOIB|BON|BOP|"

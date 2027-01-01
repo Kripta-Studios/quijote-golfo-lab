@@ -63,17 +63,11 @@ def export(anchor: str, stage: int) -> Path:
     return dest
 
 
-def run(anchor: str, stage: int, batch: int) -> None:
-    out = OUT / anchor
+def evaluate_checkpoint(model: Path, out: Path, stage: int, batch: int) -> None:
     name = f"s{stage}" if stage else "raw"
     dest = out / name
     if list(dest.rglob("results_*.json")):
         raise FileExistsError(dest)
-    model = (
-        export(anchor, stage)
-        if stage or anchor == "picaro-v6"
-        else ARTIFACTS / "models" / anchor / "ck_100"
-    )
     cmd = [
         sys.executable,
         "-m",
@@ -139,4 +133,13 @@ if __name__ == "__main__":
             if stage > 5:
                 diagnostics(args.anchor, stage, f"s{stage - 1}")
         else:
-            run(args.anchor, stage, args.batch)
+            directory = OUT / args.anchor
+            result = directory / (f"s{stage}" if stage else "raw")
+            if list(result.rglob("results_*.json")):
+                raise FileExistsError(result)
+            model = (
+                export(args.anchor, stage)
+                if stage or args.anchor == "picaro-v6"
+                else ARTIFACTS / "models" / args.anchor / "ck_100"
+            )
+            evaluate_checkpoint(model, directory, stage, args.batch)

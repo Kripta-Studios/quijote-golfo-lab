@@ -5,6 +5,27 @@ from types import MethodType
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.overrides import TorchFunctionMode
+
+
+class OrderedCopyMass(TorchFunctionMode):
+    """Reduce duplicate Pícaro pointer and phrase contributions in a fixed order."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is Tensor.scatter_add_ and args[0].is_floating_point():
+            dest, dim, index, values = args
+            if dest.ndim == 3 and dim == -1 and index.stride(1) == 0:
+                # The pointer projects one common list of source IDs for every t.
+                keys = index[:, 0]
+                same = keys[:, :, None] == keys[:, None, :]
+                mass = values @ same.to(values.dtype)
+                return dest.scatter_(dim, index, dest.gather(dim, index) + mass)
+            if dest.ndim == 1 and dim == 0 and index.numel():
+                sorted_ids, order = index.sort(stable=True)
+                keys, counts = sorted_ids.unique_consecutive(return_counts=True)
+                mass = torch.segment_reduce(values[order], "sum", lengths=counts)
+                return dest.index_copy_(0, keys, dest[keys] + mass)
+        return func(*args, **(kwargs or {}))
 
 
 def route_moe(

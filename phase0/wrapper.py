@@ -1,5 +1,6 @@
 """One causal readout per window, with document boundaries enforced at the backbone."""
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -17,7 +18,7 @@ from .causal_dawg import CausalDAWG
 from .chunked_rls import ChunkedRLS
 from .meta_mixer import SoftBayesMetaMixer
 from .neural_cache import NeuralCache
-from .picaro import pack_experts
+from .picaro import OrderedCopyMass, pack_experts
 
 
 class Phase0Config(PretrainedConfig):
@@ -47,11 +48,8 @@ class Phase0Config(PretrainedConfig):
 
 def backbone_outputs(model: PreTrainedModel, ids: Tensor) -> tuple[Tensor, Tensor]:
     """Capture the exact head input. Pícaro shares x_final with its pointer projection."""
-    head = (
-        model.pointer
-        if model.config.model_type == "picaro_v6_phrase"
-        else model.get_output_embeddings()
-    )
+    picaro = model.config.model_type == "picaro_v6_phrase"
+    head = model.pointer if picaro else model.get_output_embeddings()
     captured = []
     hook = (
         head.register_forward_pre_hook(lambda module, args: captured.append(args[0]))
@@ -59,9 +57,10 @@ def backbone_outputs(model: PreTrainedModel, ids: Tensor) -> tuple[Tensor, Tenso
         else None
     )
     try:
-        output = model(
-            input_ids=ids, use_cache=False, output_hidden_states=head is None
-        )
+        with OrderedCopyMass() if picaro else nullcontext():
+            output = model(
+                input_ids=ids, use_cache=False, output_hidden_states=head is None
+            )
     finally:
         if hook is not None:
             hook.remove()

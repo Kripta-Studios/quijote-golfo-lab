@@ -77,6 +77,6 @@ def deciles(anchor: str, stage: int) -> list[float]:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("anchor", choices=["baseline", "picaro-v6"])
+    parser.add_argument("anchor", help="Run folder relative to PHASE0_RUN_DIR")
     args = parser.parse_args()
     print(tables(args.anchor))
