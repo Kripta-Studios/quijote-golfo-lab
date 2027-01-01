@@ -1,5 +1,7 @@
 """CPU contract tests for the opt-in v2 architecture and training recipe."""
 
+from pathlib import Path
+
 import pytest
 import torch
 from torch import Tensor
@@ -368,3 +370,73 @@ def test_v2_budget_and_cli() -> None:
             and custom.conf_reweight
             and custom.lexical_blanking == 0.1
         )
+
+
+def test_v2_export_growth_and_inference(tmp_path: Path) -> None:
+    from transformers import AutoModelForCausalLM
+
+    from quijote_x.uploop import uploop_expand
+    from train.verify_session8 import isolation
+
+    flags = {
+        "clb_mode": "mhc_lite",
+        "hash_route_layers": 1,
+        "moe_affinity": "sqrt_softplus",
+        "use_attn_sink": True,
+        "partial_rotary_factor": 0.5,
+        "rope_theta_swa": 4000.0,
+        "segmented_attn": True,
+        "engram_v2": True,
+    }
+    model = Model(Config.tiny_smoke(phase_a=True, **flags))
+    model.gradient_checkpointing_enable()
+    ids = torch.randint(2, 96, (2, 24))
+    ids[:, 9] = 1
+    model(ids, labels=ids).loss.backward()
+    assert all(p.grad is None or p.grad.isfinite().all() for p in model.parameters())
+    model.zero_grad(set_to_none=True)
+    model.eval()
+    with torch.no_grad():
+        before = model(ids).logits
+        model, _ = uploop_expand(model, Config.tiny_smoke(**flags))
+        assert torch.equal(before, model(ids).logits)
+        model.set_inner_routes("inner6")
+        model.save_pretrained(tmp_path)
+        restored = AutoModelForCausalLM.from_pretrained(
+            tmp_path, trust_remote_code=True, local_files_only=True
+        )
+        torch.testing.assert_close(
+            restored.state_dict(), model.state_dict(), rtol=0, atol=0
+        )
+        # Repacked FP32 bilinear projections can change the last bit across loads.
+        torch.testing.assert_close(
+            restored(ids).logits, model(ids).logits, rtol=0, atol=2e-6
+        )
+        checks = isolation(restored, ids)
+        assert checks["finite"] and checks["max_log_partition"] < 1e-5
+        assert checks["batch_diff"] == checks["future_diff"] == checks["eos_reset"] == 0
+
+
+def test_paired_sign_and_language_units() -> None:
+    from train.eval_val_rows import LANGS, summarize
+    from train.verify_session8 import compare
+
+    docs = [
+        {
+            "lang": key,
+            "row": i,
+            "bits": 2000,
+            "bytes": 1000,
+            "bpb": 2.0,
+            "domain": "web",
+        }
+        for i, key in enumerate(LANGS * 3)
+    ]
+    result = compare(
+        summarize([{**d, "bits": 1999, "bpb": 1.999} for d in docs]), summarize(docs)
+    )
+    assert result["gain_mBPB"] == pytest.approx(1)
+    assert all(v == pytest.approx(1) for v in result["language_gain_mBPB"].values())
+    assert result["paired_candidate_minus_reference"]["ci95"] == pytest.approx(
+        [-0.001, -0.001]
+    )

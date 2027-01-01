@@ -34,7 +34,13 @@ def create(root: Path, path: Path, rung: Rung) -> Trainer:
     spec = recipe(rung)
     inputs = Inputs.resolve(spec, root)
     cfg, count = spec.training(8, 101)
-    cfg = replace(cfg, soap_freq=20, vram_fraction=0.84, log_every=5)
+    cfg = replace(
+        cfg,
+        soap_freq=20,
+        vram_fraction=0.84,
+        log_every=5,
+        cpu_offload=True if spec.v2 else cfg.cpu_offload,
+    )
     sizes = byte_lengths(inputs.tokenizer)
     initial, final = spec.models()
     model = initialize_model(initial, inputs.tokenizer, count, inputs.ppmi_path)
