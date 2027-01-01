@@ -60,9 +60,15 @@ def test_calibration_matches_full_distribution():
     import torch
     from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
 
-    from phase0.calibrate import observe, scores
-    from phase0.dev_mirror import candidates
+    from phase0.simplex import Evidence
     from phase0.wrapper import Phase0CausalLMWrapper, backbone_outputs
+
+    class DFA(torch.nn.Module):
+        def get_valid_mask(self, ids):
+            return (torch.arange(16) != 15).expand(*ids.shape, 16)
+
+        def apply_mask(self, z, ids):
+            return z.masked_fill(~self.get_valid_mask(ids), -torch.inf).log_softmax(-1)
 
     cfg = GPTNeoXConfig(
         vocab_size=16,
@@ -72,24 +78,77 @@ def test_calibration_matches_full_distribution():
         intermediate_size=16,
     )
     model = GPTNeoXForCausalLM(cfg).eval()
-    x = torch.tensor([[1, 4, 5, 4, 5, 2, 7, 3, 2], [3, 4, 4, 8, 7, 5, 6, 9, 3]])
-    params = candidates()[0]
+    x = torch.tensor([[1, 15, 5, 4, 5, 2, 7, 3, 2], [3, 4, 4, 8, 7, 5, 6, 9, 3]])
     ids = x[:, :-1]
+    mixer = {"prior": [0.7, 0.0, 0.2, 0.1], "eta_sb": 0.10}
+    wrapper = Phase0CausalLMWrapper.wrap(
+        model, params={"mixer": mixer, "unigram": {}}, dfa=DFA()
+    )
     z, h = backbone_outputs(model, ids)
-    for stage, evidence in observe(
-        x, z, h, {"mu": torch.zeros(8), "W_wh": torch.eye(8)}, params, False
-    ):
-        proposal = {
-            **params,
-            "mixer": dict(
-                params["mixer"], prior=[0.9, 0.1] if stage == 5 else [0.9, 0.08, 0.02]
-            ),
-        }
-        p = scores(x, evidence, stage, {**params, str(stage): proposal}, False)
-        output = Phase0CausalLMWrapper.wrap(model, stage, proposal)(ids)
-        torch.testing.assert_close(
+    z = wrapper.rls(ids, h, wrapper.dfa.apply_mask(z, ids), wrapper.W_rls, wrapper.mu)
+    p = wrapper.mixer.temperature(ids, z)
+    q = torch.stack(
+        [
             p,
-            output.logits.softmax(-1).gather(-1, x[:, 1:, None]),
-            rtol=1e-5,
-            atol=2e-7,
-        )
+            wrapper.dawg(ids, p),
+            wrapper.unigram(ids, p),
+            wrapper.cache(ids, h, p, wrapper.mu, wrapper.W_wh),
+        ],
+        -1,
+    )
+    mask = wrapper.dfa.get_valid_mask(ids)
+    obs = q.gather(2, x[:, 1:, None, None].expand(-1, -1, 1, 4)).squeeze(2)
+    legal = (q * mask[..., None]).sum(2)
+    evidence = Evidence(ids, obs, legal, torch.ones_like(ids))
+    expected = evidence.likelihood(mixer)
+    expected[0, 0] = 0
+    assert (legal < 0.9999).any()
+    assert wrapper.active_docs == ["unigram", "cache"]
+    actual = wrapper(ids).logits.exp().gather(-1, x[:, 1:, None]).squeeze(-1)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-7)
+
+
+def test_weighted_simplex_and_blend():
+    import torch
+
+    from phase0.grids import BIAS, NEWTON, SOFT, SOLO, WEIGHTS
+    from phase0.simplex import Evidence, solo_blends
+
+    assert [len(g) for g in (BIAS, WEIGHTS, NEWTON, SOFT)] == [15, 192, 81, 35]
+    assert [len(g) for g in SOLO.values()] == [27, 27, 36, 4, 27, 24, 64]
+    obs = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
+    weights = torch.tensor([[0.7, 0.3]])
+    ev = Evidence(
+        torch.ones(1, 2, dtype=torch.long), obs, torch.ones_like(obs), weights
+    )
+    torch.testing.assert_close(ev.em(), weights[0].double())
+    scores, blend = solo_blends(
+        obs[..., 0], obs[None, ..., 1], torch.ones(1, 1, 2), weights.double()
+    )
+    assert abs(float(blend[0]) - 0.3) < 0.001
+    assert abs(float(scores[0]) - 0.88129) < 1e-5
+    cfg, _ = ev.optimize()
+    assert abs(cfg["prior"][0] - 0.7) < 0.001
+    assert abs(sum(cfg["prior"]) - 1) < 1e-7
+
+
+def test_training_only_mirror_shapes():
+    import pytest
+
+    from phase0.cal_indexes import LIMIT
+    from phase0.dev_mirror import OUT, SHARD
+    from phase0.mirror_scores import Mirror
+
+    if not SHARD.exists() or not (OUT / "mirror.json").exists():
+        pytest.skip("No real mirror")
+    import json
+
+    manifest = json.loads((OUT / "mirror.json").read_text())
+    assert min(d["row"] for docs in manifest.values() for d in docs) >= LIMIT
+    for screen, count in [(True, 200), (False, 700)]:
+        docs = Mirror.load("tune", screen, "cpu")
+        assert docs.ids.shape == (count, 1000)
+        assert docs.valid[:, 999].any()
+        assert docs.weights()[~docs.valid].sum() == 0
+        if not screen:
+            assert docs.valid.sum() == sum(d["length"] for d in manifest["tune"])

@@ -11,10 +11,11 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
 
+from .corpus import token_bytes
 from .runtime import ARTIFACTS, ROOT
 
 SHARD = ROOT / "datos/data/train-00000-of-00004.parquet"
-OUT = Path(os.environ.get("PHASE0_RUN_DIR", ARTIFACTS / "phase0/session2"))
+OUT = Path(os.environ.get("PHASE0_RUN_DIR", ARTIFACTS / "phase0/v2"))
 LANGS = ("es", "ca", "gl", "eu")
 GAZETTE = re.compile(
     r"\b(?:BOE|DOGC|BOPV|EHAA|DOG|BOG|BOB|DOGV|BOIB|BON|BOP|"
@@ -44,6 +45,7 @@ def build_mirror(output: Path = OUT / "mirror.json") -> None:
     tok = Tokenizer.from_file(
         str(ROOT / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json")
     )
+    raw = token_bytes()
     shard = pq.ParquetFile(SHARD)
     if shard.metadata.num_rows != 500_000:
         raise ValueError("Expected the first Minigolfo shard")
@@ -69,8 +71,13 @@ def build_mirror(output: Path = OUT / "mirror.json") -> None:
                 key=lambda ab: ab[0] - ab[1],
             )
             for start, end in spans:
+                # A packed row can start partway through a UTF-8 code point.
+                while (
+                    start < end and raw[row[start]] and 128 <= raw[row[start]][0] < 192
+                ):
+                    start += 1
                 if end - start < 96:
-                    break
+                    continue
                 doc = row[start:end][:1000]
                 if domain == "gazette" and not GAZETTE.search(tok.decode(doc)):
                     continue
@@ -100,8 +107,21 @@ def build_mirror(output: Path = OUT / "mirror.json") -> None:
     output.write_text(json.dumps(result, indent=2))
 
 
-def documents(split: str) -> list[tuple[str, list[int]]]:
+def documents(split: str, *, screen: bool = False) -> list[tuple[str, list[int]]]:
     spec = json.loads((OUT / "mirror.json").read_text())[split]
+    if screen:
+        if split != "tune":
+            raise ValueError("Only tune can be screened")
+        needed = quotas(200)
+        sample = []
+        for entry in spec:
+            key = entry["lang"], entry["domain"]
+            if needed[key]:
+                sample.append(entry)
+                needed[key] -= 1
+        if +needed:
+            raise ValueError("Incomplete screening strata")
+        spec = sample
     rows = (
         pq.ParquetFile(SHARD)
         .read_row_groups(list(range(38, 50)), columns=["tokens"])
@@ -109,49 +129,12 @@ def documents(split: str) -> list[tuple[str, list[int]]]:
     )
     docs = []
     for d in spec:
-        if not 385000 <= d["row"] < 500000:
+        if not (385000 <= d["row"] < 500000 and 96 <= d["length"] <= 1000):
             raise ValueError("Non-mirror row")
         start = d["start"]
         doc = rows[d["row"] - 380000].as_py()[start : start + d["length"]]
         docs.append((d["lang"], doc))
     return docs
-
-
-def candidates() -> list[dict]:
-    """Screen joint proposals, then optimize the simplex weights on all tune rows."""
-    rng = random.Random(101)
-    proposals = []
-    for i in range(6):
-        choose = rng.choice
-        proposals.append(
-            {
-                "dawg": {
-                    "discount": choose([0.45, 0.65, 0.8]),
-                    "theta": choose([1.0, 4.0, 10.0]),
-                },
-                "cache": {
-                    "theta_c": choose([8.0, 16.0, 32.0, 48.0]),
-                    "lambda_rec": choose([0.1, 0.4, 0.7]),
-                    "kappa_c": choose([64.0, 256.0, 512.0]),
-                },
-                "rls": {
-                    "eta_w": [0.04, 0.2, 0.6, 1.2, 0.1, 0.4][i],
-                    "eta_b": choose([0.01, 0.04, 0.12]),
-                    "gamma_w": choose([0.98, 0.995, 1.0]),
-                    "beta_m": choose([0.5, 0.8, 0.9]),
-                    "lambda_rls": choose([128.0, 512.0, 2048.0]),
-                    "rho_rls": choose([0.999, 1.0]),
-                },
-                "mixer": {
-                    "beta0": choose([0.98, 1.0, 1.02]),
-                    "h0": choose([32.0, 128.0, 512.0]),
-                    "gamma_beta": choose([0.99, 1.0]),
-                    "eta_sb": choose([0.01, 0.03, 0.1]),
-                    "alpha_fs": choose([0.001, 0.005, 0.02]),
-                },
-            }
-        )
-    return proposals
 
 
 if __name__ == "__main__":

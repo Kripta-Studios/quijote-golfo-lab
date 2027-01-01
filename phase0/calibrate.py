@@ -1,194 +1,305 @@
-"""Evaluate the ck_050 calibration proposals exclusively on training rows."""
+"""Frozen six-stage ck_050 calibration. The check split is opened after freezing."""
 
 import argparse
 import json
-from itertools import pairwise, product
 from time import perf_counter
 
 import torch
 from safetensors.torch import load_file
-from tokenizers import Tokenizer
 from torch import Tensor
 from transformers import AutoModelForCausalLM
 
+from .bpe_product_dfa import BPEProductDFA
+from .cal_indexes import TYPES, paths
 from .causal_dawg import CausalDAWG
+from .causal_unigram import CausalUnigram
 from .chunked_rls import ChunkedRLS
-from .dev_mirror import LANGS, OUT, build_mirror, candidates, documents
+from .corpus import OUTPUT
+from .dev_mirror import OUT, build_mirror
+from .grids import BIAS, DOCUMENTS, INDEXES, NEWTON, SOLO, WEIGHTS, Params
 from .meta_mixer import SoftBayesMetaMixer
+from .mirror_scores import Batch, Mirror
 from .neural_cache import NeuralCache
-from .picaro import pack_experts
-from .runtime import ARTIFACTS, ROOT, gpu_lock
-from .wrapper import backbone_outputs
+from .runtime import ARTIFACTS, gpu_lock
+from .simplex import TINY, Evidence, solo_blends
+from .wrapper import Phase0CausalLMWrapper
 
-PRIORS = [
-    [1 - d - c, d, c]
-    for d, c in product((0.005, 0.02, 0.05, 0.1, 0.2), (0.002, 0.01, 0.03, 0.08))
-]
-STAGES = (0, 5, 6, 7, 8)
+STAGES = (0, 1, 3, 4, 8)
 
 
-def observe(
-    x: Tensor, z: Tensor, hidden: Tensor, whitening: dict, params: dict, screen: bool
-):
-    target = x[:, 1:, None]
-    ids = x[:, :-1].contiguous()
-    dawg = CausalDAWG(**params["dawg"])
-    cache = NeuralCache(**params["cache"])
+def load_dfa() -> BPEProductDFA:
+    dfa = BPEProductDFA()
+    dfa.load_state_dict(load_file(OUTPUT / "bpe_product_dfa.safetensors"), assign=True)
+    return dfa
 
-    def evidence(p: Tensor) -> Tensor:
-        return torch.cat(
-            [
-                q.gather(-1, target)
-                for q in (p, dawg(ids, p), cache(ids, hidden, p, **whitening))
-            ],
-            dim=-1,
+
+def load_indexes(specs: list[Params], prior: list[float], *, final: bool) -> dict:
+    store = {}
+    for spec, w in zip(specs, prior[1:], strict=False):
+        owner = spec.get("share_from") or spec["name"]
+        kind = spec["type"]
+        if w and owner not in store:
+            store[owner] = TYPES[kind].from_pretrained(paths(final=final)[kind])
+    return store
+
+
+def ladder(
+    rls: Params, newton: Params, solo: Params, mixture: Params
+) -> dict[int, Params]:
+    settings = {
+        "use_rls": bool(rls),
+        "rls": rls,
+        "use_newton": bool(newton),
+        "mixer": newton,
+        "doc_experts": [],
+    }
+    specs = [{**entry, "kwargs": solo[entry["name"]]} for entry in INDEXES]
+    prior = mixture["prior"][:5]
+    if not sum(prior):
+        prior = [1, 0, 0, 0, 0]
+    return {
+        0: {"params": {}},
+        1: {"params": {}},
+        3: {"params": settings},
+        4: {
+            "params": {**settings, "mixer": {**newton, "prior": prior}},
+            "index_experts": specs,
+        },
+        8: {
+            "params": {
+                **settings,
+                "doc_experts": DOCUMENTS,
+                **{name: solo[name] for name in DOCUMENTS},
+                "mixer": {**newton, **mixture},
+            },
+            "index_experts": specs,
+        },
+    }
+
+
+class Calibration:
+    def __init__(self, anchor: str):
+        self.out = OUT / anchor
+        source = ARTIFACTS / "models" / anchor / "ck_050"
+        model = AutoModelForCausalLM.from_pretrained(
+            source, trust_remote_code=True, local_files_only=True
         )
+        self.wrapper = Phase0CausalLMWrapper.wrap(
+            model,
+            stage=1,
+            dfa=load_dfa(),
+            whiten_tensors=load_file(self.out / "ck_050.safetensors"),
+        ).cuda()
+        self.batch_size = 2 if anchor == "picaro-v6" else 4
+        self.screen = Mirror.load("tune", True)
+        self.tune = Mirror.load("tune")
+        self.rls: Params = {}
+        self.newton: Params = {}
+        self.indexes: dict = {}
+        self.report: Params = {}
+        self.start = perf_counter()
 
-    if not screen:
-        raw = evidence(z.softmax(-1))
-        yield 0, raw[..., :1]
-        yield 5, raw[..., :2]
-        yield 6, raw
-    adjusted = ChunkedRLS(**params["rls"])(ids, hidden, z, whitening["W_wh"])
-    if not screen:
-        yield 7, evidence(adjusted.softmax(-1))
-    yield 8, evidence(SoftBayesMetaMixer(**params["mixer"]).temperature(ids, adjusted))
+    def save(self, key: str, value: object) -> None:
+        self.report[key] = value
+        (self.out / "calibration.json").write_text(json.dumps(self.report, indent=2))
+        print(key, round(perf_counter() - self.start, 1), str(value)[:350], flush=True)
 
+    def adjust(self, b: Batch, rls: ChunkedRLS | None = None) -> Tensor:
+        if rls is None:
+            if not self.rls:
+                return b.z
+            rls = ChunkedRLS(**self.rls).to(b.z.device)
+        return rls(b.ids, b.h, b.z, self.wrapper.W_rls, self.wrapper.mu)
 
-def scores(
-    ids: Tensor, observations: Tensor, stage: int, config: dict, optimize: bool
-) -> Tensor:
-    if stage == 0:
-        return observations
-    choices = PRIORS if optimize else [config[str(stage)]["mixer"]["prior"]]
-    if stage == 5:
-        choices = [[1 - p[1], p[1]] for p in choices]
-    if stage < 8:
-        return observations @ observations.new_tensor(choices).T
-    values = []
-    for prior in choices:
-        mixer = SoftBayesMetaMixer(**dict(config["mixer"], prior=prior))
-        values.append((observations * mixer.weights(ids, observations)[:, :-1]).sum(-1))
-    return torch.stack(values, -1)
+    def neural(self, b: Batch) -> Tensor:
+        z = self.adjust(b)
+        if not self.newton:
+            return z.softmax(-1)
+        return SoftBayesMetaMixer(**self.newton).temperature(b.ids, z)
 
-
-def evaluate(
-    model,
-    whitening: dict,
-    docs: list,
-    proposals: list[dict],
-    screen: bool = False,
-    optimize: bool = True,
-) -> tuple[dict, dict]:
-    tok = Tokenizer.from_file(
-        str(ROOT / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json")
-    )
-    sizes = {i: len(s) for s, i in tok.get_vocab().items()}
-    num = torch.zeros(
-        len(proposals), len(STAGES), len(PRIORS), 4, device="cuda", dtype=torch.float64
-    )
-    denom = torch.zeros(4, dtype=torch.float64)
-    docs = sorted(docs, key=lambda d: len(d[1]), reverse=True)
-    for start in range(0, len(docs), 4):
-        batch = docs[start : start + 4]
-        width = min(256 if screen else 1000, len(batch[0][1]))
-        x = torch.zeros(len(batch), width + 1, dtype=torch.long)
-        x[:, 0] = 1
-        lang = torch.zeros(len(batch), 4)
-        counts = []
-        for i, (name, doc) in enumerate(batch):
-            seq = doc[:width]
-            counts.append(len(seq))
-            x[i, 1 : len(seq) + 1] = torch.tensor(seq)
-            j = LANGS.index(name)
-            lang[i, j] = 1
-            denom[j] += sum(sizes[k] for k in seq)
-        x = x.cuda()
-        valid = (
-            torch.arange(width, device=x.device)
-            < torch.tensor(counts, device=x.device)[:, None]
-        )
-        lang = lang.cuda()
-        z, h = backbone_outputs(model, x[:, :-1].contiguous())
-        for j, config in enumerate(proposals):
-            for stage, observations in observe(x, z, h, whitening, config, screen):
-                p = scores(x, observations, stage, config, optimize)
-                bits = (
-                    -p.clamp_min(1e-38).log2().masked_fill_(~valid[..., None], 0).sum(1)
-                )
-                num[j, STAGES.index(stage), : bits.size(1)] += bits.T @ lang
-        if start % 100 == 0:
-            print(start, len(docs), perf_counter(), flush=True)
-    if not denom.min():
-        raise ValueError("Missing language")
-    avg = (num.cpu() / denom) @ torch.tensor([0.4, 0.2, 0.2, 0.2], dtype=torch.float64)
-    if not avg.isfinite().all():
-        raise ValueError("Nonfinite calibration score")
-    metrics = {}
-    best = avg[:, -1].min(-1).values.argmin().item() if screen else 0
-    selected = proposals[best]
-    for stage in (8,) if screen else STAGES:
-        values = avg[
-            best, STAGES.index(stage), : len(PRIORS) if optimize and stage else 1
+    def sweep(
+        self, docs: Mirror, choices: list[Params], *, newton: bool = False
+    ) -> list[dict]:
+        modules = [
+            (SoftBayesMetaMixer(**c) if newton else ChunkedRLS(**c).cuda())
+            for c in choices
         ]
-        choice = values.argmin().item()
-        metrics[str(stage)] = values[choice].item()
-        if optimize and stage:
-            p = PRIORS[choice]
-            prior = [1 - p[1], p[1]] if stage == 5 else p
-            selected[str(stage)] = {
-                "dawg": selected["dawg"],
-                "cache": selected["cache"],
-                "rls": selected["rls"],
-                "mixer": dict(selected["mixer"], prior=prior),
-            }
-    return selected, metrics
+        weights = torch.stack([docs.weights(), docs.weights(100)])
+        scores = weights.new_zeros((len(choices) + 1, 2))
+        for i, b in enumerate(docs.batches(self.wrapper, self.batch_size)):
+            z = self.adjust(b) if newton else b.z
+            wt = weights[:, *b.section]
+            for j, module in enumerate([None, *modules]):
+                if module is None:
+                    p = z.softmax(-1)
+                elif newton:
+                    p = module.temperature(b.ids, z)
+                else:
+                    p = self.adjust(b, module).softmax(-1)
+                bits = -b.target(p).clamp_min(TINY).log2()
+                scores[j] += (bits * wt).sum((1, 2))
+                del p
+            if i % 20 == 0:
+                print(
+                    "sweep",
+                    len(choices),
+                    i * self.batch_size,
+                    round(perf_counter() - self.start, 1),
+                    flush=True,
+                )
+        if not scores.isfinite().all():
+            raise ValueError("Nonfinite sweep")
+        return [
+            {"params": params, "weighted": score, "pos_0_99": early}
+            for params, (score, early) in zip(
+                [{}, *choices], scores.tolist(), strict=True
+            )
+        ]
+
+    def tune_neural(self) -> None:
+        raw, dfa = [self.tune.weights().float().zero_() for _ in range(2)]
+        for b in self.tune.batches(self.wrapper, self.batch_size):
+            raw[b.section] = b.raw
+            dfa[b.section] = b.target(b.z.softmax(-1))
+        self.save("A", {"raw": self.tune.metrics(raw), "dfa": self.tune.metrics(dfa)})
+
+        def best(values: list[Params]) -> Params:
+            return min(values, key=lambda v: v["weighted"])["params"]
+
+        bias = self.sweep(self.screen, BIAS)
+        self.save("B_bias", bias)
+        chosen = best(bias[1:])
+        grid = self.sweep(self.screen, [{**chosen, **p} for p in WEIGHTS])
+        self.save("B_weights", grid)
+        winner = best([*bias[1:], *grid[1:]])
+        eta = winner["eta_b"]
+        refinement = self.sweep(
+            self.screen,
+            [
+                {**winner, "eta_b": rate}
+                for rate in sorted({eta, eta / 2, 1.5 * eta, 0.015})
+            ],
+        )
+        self.save("B_refinement", refinement)
+        validation = self.sweep(self.tune, [best(refinement[1:])])
+        self.rls = best(validation)
+        self.save("B", validation)
+        grid = self.sweep(self.tune, NEWTON, newton=True)
+        self.newton = best(
+            [x for x in grid if x["pos_0_99"] <= grid[0]["pos_0_99"] + 0.00002]
+        )
+        self.save("C", {"chosen": self.newton, "grid": grid})
+
+    def expert(self, name: str, config: Params, b: Batch, p: Tensor) -> Tensor:
+        if name == "cache":
+            return NeuralCache(**config)(
+                b.ids, b.h, p, self.wrapper.mu, self.wrapper.W_wh
+            )
+        if name == "dawg":
+            return CausalDAWG(**config)(b.ids, p)
+        if name == "unigram":
+            return CausalUnigram(**config)(b.ids, p)
+        owner = "raw_fm_short" if name == "raw_fm_long" else name
+        return self.indexes[owner].query_batch(b.ids, p, **config)
+
+    def tune_experts(self) -> Params:
+        docs = self.screen
+        options = [(name, kw) for name, settings in SOLO.items() for kw in settings]
+        targets = torch.zeros(len(options), *docs.ids.shape, device=docs.ids.device)
+        legal = torch.ones_like(targets)
+        base = torch.zeros_like(targets[0])
+        for i, b in enumerate(docs.batches(self.wrapper, self.batch_size)):
+            p = self.neural(b)
+            valid = self.wrapper.dfa.get_valid_mask(b.ids)
+            base[b.section] = b.target(p)
+            for k, (name, kw) in enumerate(options):
+                q = self.expert(name, kw, b, p)
+                targets[k, *b.section], legal[k, *b.section] = b.evidence(q, valid)
+                del q
+            if i % 5 == 0:
+                print(
+                    "solo",
+                    i * self.batch_size,
+                    round(perf_counter() - self.start, 1),
+                    flush=True,
+                )
+        choices = {}
+        start = 0
+        for name, settings in SOLO.items():
+            stop = start + len(settings)
+            scores, blends = solo_blends(
+                base, targets[start:stop], legal[start:stop], docs.weights()
+            )
+            if not scores.isfinite().all():
+                raise ValueError(f"Nonfinite {name} sweep")
+            choices[name] = settings[int(scores.argmin())]
+            self.save(
+                "D_" + name,
+                {
+                    "winner": choices[name],
+                    "scores": scores.tolist(),
+                    "blends": blends.tolist(),
+                },
+            )
+            start = stop
+        return choices
+
+    def observe(self, docs: Mirror, solo: Params) -> tuple[Evidence, dict]:
+        targets = torch.zeros(*docs.ids.shape, 8, device=docs.ids.device)
+        legal = torch.ones_like(targets)
+        raw, dfa = torch.zeros_like(targets[..., 0]), torch.zeros_like(targets[..., 0])
+        for b in docs.batches(self.wrapper, self.batch_size):
+            p = self.neural(b)
+            valid = self.wrapper.dfa.get_valid_mask(b.ids)
+            raw[b.section] = b.raw
+            dfa[b.section] = b.target(b.z.softmax(-1))
+            targets[*b.section, 0] = b.target(p)
+            for k, (name, kw) in enumerate(solo.items(), 1):
+                q = self.expert(name, kw, b, p)
+                targets[*b.section, k], legal[*b.section, k] = b.evidence(q, valid)
+                del q
+        return Evidence(docs.ids, targets, legal, docs.weights()), {
+            0: docs.metrics(raw),
+            1: docs.metrics(dfa),
+            3: docs.metrics(targets[..., 0]),
+        }
+
+    @staticmethod
+    def score(docs: Mirror, obs: Evidence, metrics: dict, stages: dict) -> dict:
+        for i in (4, 8):
+            mixer = stages[i]["params"]["mixer"].copy()
+            if i == 4:
+                mixer.update(prior=[*mixer["prior"], 0.0, 0.0, 0.0], eta_sb=0.0)
+            metrics[i] = docs.metrics(obs.likelihood(mixer))
+        return metrics
+
+    def run(self) -> None:
+        self.tune_neural()
+        self.indexes = load_indexes(INDEXES, [1.0] * 5, final=False)
+        solo = self.tune_experts()
+        obs, metrics = self.observe(self.tune, solo)
+        mixture, trace = obs.optimize()
+        self.save("E", {"chosen": mixture, "trace": trace})
+        stages = ladder(self.rls, self.newton, solo, mixture)
+        self.save("tune", self.score(self.tune, obs, metrics, stages))
+        with (self.out / "frozen_v2.json").open("x") as f:
+            json.dump(stages, f, indent=2)
+        check = Mirror.load("check")
+        obs, metrics = self.observe(check, solo)
+        self.save("check", self.score(check, obs, metrics, stages))
 
 
 @torch.inference_mode()
 def calibrate(anchor: str) -> None:
-    out = OUT / anchor
+    if (OUT / anchor / "frozen_v2.json").exists():
+        raise FileExistsError("Frozen configuration exists")
     if not (OUT / "mirror.json").exists():
         build_mirror()
-    tune = documents("tune")
-    cfgfile = out / "frozen.json"
-    model = AutoModelForCausalLM.from_pretrained(
-        ARTIFACTS / "models" / anchor / "ck_050",
-        trust_remote_code=True,
-        local_files_only=True,
-    ).eval()
-    if anchor == "picaro-v6":
-        pack_experts(model)
-        index = model.br_index
-        del model.br_index
-        model.cuda()
-        model.register_buffer("br_index", index)
-    else:
-        model.cuda()
-    whitening = load_file(out / "ck_050.safetensors", device="cuda:0")
-    selected, screen = evaluate(model, whitening, tune[:48], candidates(), screen=True)
-    print("screen", screen, selected, flush=True)
-    selected, train = evaluate(model, whitening, tune, [selected])
-    selected["0"] = {}
-    cfgfile.write_text(json.dumps({k: selected[str(k)] for k in STAGES}, indent=2))
-    print("tune", train, flush=True)
-    _, check = evaluate(
-        model, whitening, documents("check"), [selected], optimize=False
-    )
-    print("check", check, flush=True)
-    metrics = list(check.values())
-    report = {
-        "screen": screen,
-        "tune": train,
-        "check": check,
-        "monotone": all(a > b for a, b in pairwise(metrics)),
-    }
-    (out / "calibration.json").write_text(json.dumps(report, indent=2))
+    with gpu_lock():
+        Calibration(anchor).run()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("anchor", choices=["baseline", "picaro-v6"])
-    args = parser.parse_args()
-    with gpu_lock():
-        calibrate(args.anchor)
+    calibrate(parser.parse_args().anchor)
