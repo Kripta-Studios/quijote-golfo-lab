@@ -9,7 +9,7 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 from .benchmark import REPO, TOOLS
 from .dev_mirror import OUT
-from .runtime import ARTIFACTS, gpu_lock
+from .runtime import gpu_lock
 from .wrapper import Phase0CausalLMWrapper, Phase0Config
 
 
@@ -41,6 +41,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     out = OUT / args.anchor
     directory = out / f"{args.anchor}_stage{args.stage}"
-    if args.stage == 0 and args.anchor == "baseline":
-        directory = ARTIFACTS / "models" / args.anchor / "ck_100"
     positions(directory, out / f"position{args.stage}.json")

@@ -25,7 +25,7 @@ def tables(anchor: str) -> str:
         "|Step|BPB gain|95% paired interval|P(gain > 0)|Winner changed without top 5|",
         "|---|---:|---:|---:|---|",
     ]
-    for stage, prev in [(0, 0), (5, 0), (6, 5), (7, 6), (8, 7)]:
+    for stage, prev in [(0, 0), (1, 0), (3, 1), (4, 3), (8, 4)]:
         name = f"s{stage}" if stage else "raw"
         reference = f"s{prev}" if prev else "raw"
         (run_path,) = (root / name).rglob("results_*.json")
@@ -39,7 +39,7 @@ def tables(anchor: str) -> str:
             run["results"][f"spanislm_bpb_{lang}"]["bits_per_byte,none"]
             for lang in LANGS
         ]
-        pair = f"{name}_{reference}" if stage else "s5_raw"
+        pair = f"{name}_{reference}" if stage else "s1_raw"
         stats = read(root / f"{pair}_bootstrap_pareado.json")
         source = "b" if stage else "a"
         if abs(weighted(scores) - stats["punto"]["ponderado"][source]) > 1e-8:
