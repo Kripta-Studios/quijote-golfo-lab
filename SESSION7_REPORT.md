@@ -5,9 +5,9 @@ NVIDIA GeForce RTX 5070 Ti Laptop GPU · PyTorch 2.11.0+cu128 · seed 101 · eag
 | Run | tok/s | allocated GB | reserved GB |
 |---|---:|---:|---:|
 | S5 proxy, B=1 | 443.829 | 8.501714 | 10.166993 |
-| G0 M1, B=48, mb=8 | 4122.515 | 8.943596 | 9.714008 |
+| G0 M1, B=48, mb=8 | 4084.151 | 9.053758 | 9.808380 |
 
-G0 passed. The observed ratio is 9.289× across different batch sizes. Skips 0, nonfinite 0, growth difference 0.0, G2 telemetry control 0 bytes. CPU EMA and snapshots at u=0.80.
+G0 passed. The observed ratio is 9.202× across different batch sizes. Skips 0, nonfinite 0, growth difference 0.0, G2 telemetry control 0 bytes. CPU EMA and snapshots at u=0.80.
 
 The first two attempts ran out of CUDA memory on 500 MiB and 250 MiB allocations. G0 passed after chunking the FP32 log partition, casting the UltraMem norm and offloading FP32 Muon momentum between updates. The locked CUDA regression checked exact Muon and soup parity and less than 100 MB of extra allocation on a step-100 SGD control. The separate G2 control used a zero-LR step on all expert weights. The five-step timing includes the first SOAP refresh and one log step.
 
