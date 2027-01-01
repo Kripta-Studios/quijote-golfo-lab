@@ -16,6 +16,7 @@ from transformers.modeling_outputs import CausalLMOutput
 from .blocks import CleanCLBSublayer, HybridAttention, ReadoutSkip, SplineKAN7SwiGLU
 from .chorus_engram import BilinearEngramToLogits, ChorusBank, FactorEngramInjector
 from .config import QuijoteXConfig
+from .inner_routes import mix_log_probs, route_count
 from .tri_sparse import TriSparseBlock
 
 
@@ -39,6 +40,7 @@ class QuijoteXOutput(CausalLMOutput):
     hidden_cpl: Tensor | None = None
     h_out: Tensor | None = None
     cpl_stream: Tensor | None = None
+    route_logits: Tensor | None = None
 
 
 class _Replay(ExitStack):
@@ -84,6 +86,7 @@ class QuijoteXLayer(nn.Module):
         v0: Tensor | None,
         input_ids: Tensor,
         attention_mask: Tensor | None = None,
+        inner_routes: str | None = None,
     ) -> tuple[Tensor, Tensor]:
         x, gates = self.attn_port.prepare(h)
         if self.ple_proj is not None:
@@ -93,7 +96,7 @@ class QuijoteXLayer(nn.Module):
         x, gates = self.ffn_port.prepare(h)
         y = self.ffn(x)
         if self.sparse is not None:
-            y = y + self.sparse(x, input_ids)
+            y = y + self.sparse(x, input_ids, inner_routes)
         return self.ffn_port.write(h, y, gates), v0
 
     @contextmanager
@@ -144,6 +147,10 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         self.gradient_checkpointing = False
         self.checkpoint_layers: frozenset[int] | None = None
         self.post_init()
+
+    def set_inner_routes(self, mode: str | None) -> None:
+        route_count(mode)
+        self.config.inner_routes = mode
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.emb
@@ -218,6 +225,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         output_hidden_states: bool = False,
         return_dict: bool | None = None,
         return_hidden: bool = False,
+        return_routes: bool = False,
         **kwargs,
     ) -> QuijoteXOutput | tuple:
         if (
@@ -234,6 +242,14 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         docs = (input_ids == self.config.eos_token_id).cumsum(1)
         if self.config.segmented_attn:
             docs = F.pad(docs[:, :-1], (1, 0))
+        mode = None if self.training else self.config.inner_routes
+        count = route_count(mode)
+        batch = len(input_ids)
+        if count > 1:
+            input_ids = input_ids.repeat(count, 1)
+            docs = docs.repeat(count, 1)
+            if attention_mask is not None:
+                attention_mask = attention_mask.repeat(count, 1)
         emb = self.emb(input_ids)
         h = emb.unsqueeze(2).expand(-1, -1, 2, -1)
         chorus = self.chorus(input_ids) if self.chorus is not None else None
@@ -242,7 +258,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         taps = {}
         depths = self.config.readout_depths
         cpl_idx = 2 * len(self.layers) // 3
-        states = [emb] if output_hidden_states else None
+        states = [emb[:batch]] if output_hidden_states else None
         v0 = None
         for i, layer in enumerate(self.layers):
             if i in skips:
@@ -250,7 +266,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
             if str(i) in self.injectors:
                 delta = self.injectors[str(i)](h.mean(2), chorus, docs)
                 h = h + delta.unsqueeze(2)
-            args = h, docs, v0, input_ids, attention_mask
+            args = h, docs, v0, input_ids, attention_mask, mode
             if (
                 self.gradient_checkpointing
                 and self.training
@@ -268,7 +284,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
                 if i == source:
                     sources[target] = h
             if states is not None:
-                states.append(h.mean(2))
+                states.append(h[:batch].mean(2))
             if i == cpl_idx:
                 cpl_stream = h
             if i + 1 in depths or i == cpl_idx:
@@ -277,6 +293,9 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         logits = self.lm_head(h_out)
         if self.bilinear is not None:
             logits = logits + self.bilinear(h_out, chorus)
+        routes = logits.unflatten(0, (count, batch)) if count > 1 else None
+        if routes is not None:
+            logits = mix_log_probs(routes)
         loss = None
         if labels is not None:
             loss = F.cross_entropy(
@@ -287,9 +306,12 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
             loss=loss,
             logits=logits,
             hidden_states=tuple(states) if states is not None else None,
-            hidden_cpl=taps[cpl_idx + 1] if hidden else None,
-            h_out=h_out if hidden else None,
-            cpl_stream=cpl_stream if return_hidden else None,
+            hidden_cpl=taps[cpl_idx + 1][:batch] if hidden else None,
+            h_out=h_out[:batch] if hidden else None,
+            cpl_stream=(cpl_stream[:batch] if mode else cpl_stream)
+            if return_hidden
+            else None,
+            route_logits=routes if return_routes else None,
         )
         if return_dict is False or (
             return_dict is None and not self.config.use_return_dict

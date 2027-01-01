@@ -10,6 +10,7 @@ from torch import Tensor, nn
 
 from .blocks import RMSNorm
 from .config import QuijoteXConfig
+from .inner_routes import select_routes
 
 
 def _drop_weights(
@@ -140,7 +141,10 @@ class ReverseTaperedLatentMoE(nn.Module):
         self.bias_bal.add_((target - load).sign(), alpha=gamma_bal)
 
     def route(
-        self, x: Tensor, input_ids: Tensor | None = None
+        self,
+        x: Tensor,
+        input_ids: Tensor | None = None,
+        inner_routes: str | None = None,
     ) -> tuple[Tensor, Tensor]:
         if self.router is None:
             if input_ids is None:
@@ -159,16 +163,31 @@ class ReverseTaperedLatentMoE(nn.Module):
                 if self.affinity == "sigmoid"
                 else F.softplus(logits).sqrt()
             )
+            if inner_routes is not None:
+                return select_routes(
+                    logits,
+                    scores,
+                    self.bias_bal,
+                    self.top_k,
+                    inner_routes,
+                    self.num_experts,
+                )
             indices = (scores + self.bias_bal).topk(self.top_k, dim=-1).indices
             return indices, F.normalize(scores.gather(1, indices), p=1, dim=1)
 
-    def forward(self, x: Tensor, input_ids: Tensor | None = None) -> Tensor:
-        indices, weights = self.route(x, input_ids)
+    def forward(
+        self,
+        x: Tensor,
+        input_ids: Tensor | None = None,
+        inner_routes: str | None = None,
+    ) -> Tensor:
+        indices, weights = self.route(x, input_ids, inner_routes)
         self.selected_indices = indices
         if self.training and self.expert_output_dropout:
             weights = _drop_weights(
                 weights, self.expert_output_dropout, indices < self.num_experts
             )
+        width = indices.size(1)
         flat = indices.flatten()
         weights = weights.reshape(-1, 1)
         output = x.new_zeros(
@@ -176,7 +195,7 @@ class ReverseTaperedLatentMoE(nn.Module):
         )
 
         def accumulate(pairs: Tensor, values: Tensor) -> None:
-            rows = pairs // self.top_k if self.training else pairs
+            rows = pairs // width if self.training else pairs
             output.index_add_(0, rows, values.float() * weights[pairs])
 
         real = (
@@ -189,17 +208,17 @@ class ReverseTaperedLatentMoE(nn.Module):
             real = real[order]
             counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.int32)
             counts.scatter_add_(0, experts.long(), torch.ones_like(experts))
-            rows = x.index_select(0, real // self.top_k)
+            rows = x.index_select(0, real // width)
             accumulate(real, self.experts(rows, counts, experts, self.use_grouped_mm))
 
         if self.router is not None:
             copy = flat - self.num_experts - 8
             copies = ((copy >= 0) & (copy < 4)).nonzero().flatten()
-            accumulate(copies, x[copies // self.top_k] * self.copy_scale[copy[copies]])
+            accumulate(copies, x[copies // width] * self.copy_scale[copy[copies]])
             constants = (copy >= 4).nonzero().flatten()
             accumulate(constants, self.constant[copy[constants] - 4])
         if not self.training:
-            output = output.view(len(x), self.top_k, -1).sum(dim=1)
+            output = output.view(len(x), width, -1).sum(dim=1)
         return output.to(x.dtype)
 
 
@@ -309,9 +328,14 @@ class TriSparseBlock(nn.Module):
     def ultramem(self) -> UnifiedUltraMemV2 | None:
         return self.memory
 
-    def forward(self, x: Tensor, input_ids: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        input_ids: Tensor | None = None,
+        inner_routes: str | None = None,
+    ) -> Tensor:
         latent = self.W_lat_down(x.flatten(0, 1))
-        y = self.moe(latent, input_ids)
+        y = self.moe(latent, input_ids, inner_routes)
         if self.ultramem is not None:
             y = y + self.ultramem(latent)
         return self.W_lat_up(y).view_as(x)

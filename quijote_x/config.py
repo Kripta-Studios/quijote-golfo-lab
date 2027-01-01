@@ -48,6 +48,7 @@ class QuijoteXConfig(PretrainedConfig):
         moe_affinity: str = "sigmoid",
         hash_route_layers: int = 0,
         engram_v2: bool = False,
+        inner_routes: str | None = None,
         rms_norm_eps: float = DEFAULT_RMS_NORM_EPS,
         use_grouped_mm: bool = True,
         use_ultramem: bool = True,
@@ -81,6 +82,9 @@ class QuijoteXConfig(PretrainedConfig):
         self.moe_affinity = moe_affinity
         self.hash_route_layers = hash_route_layers
         self.engram_v2 = engram_v2
+        if inner_routes not in (None, "inner3", "inner6"):
+            raise ValueError("Invalid inner routes")
+        self.inner_routes = inner_routes
         self.expert_counts = list(expert_counts)
         # Dense prefix layers adopt the width of the first real expert stage.
         first = next((n for n in expert_counts if n), 0)

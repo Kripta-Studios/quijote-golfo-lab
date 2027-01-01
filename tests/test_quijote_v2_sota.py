@@ -180,3 +180,51 @@ def test_engram_gate_and_shortconv() -> None:
     c[:, :5].normal_()
     c[:, 8:].normal_()
     assert torch.equal(ref[:, 5:8], injector(x, c, docs)[:, 5:8])
+
+
+@pytest.mark.parametrize("mode", ["inner3", "inner6"])
+@torch.no_grad()
+def test_inner_mixture_and_pr149(mode: str) -> None:
+    torch.manual_seed(101)
+    model = Model(Config.tiny_smoke()).eval()
+    ids = torch.randint(2, 96, (2, 24))
+    ids[:, 10] = 1
+    baseline = model(ids).logits
+    model.set_inner_routes(mode)
+    result = model(ids, return_routes=True)
+    routes = result.route_logits
+    weights = torch.tensor([5, 1, 1] if mode == "inner3" else [5, 1, 1, 1, 1, 1])
+    expected = (routes.softmax(-1) * weights[:, None, None, None]).sum(
+        0
+    ) / weights.sum()
+    torch.testing.assert_close(result.logits.exp(), expected, atol=1e-7, rtol=1e-5)
+    assert result.logits.logsumexp(-1).abs().max() < 1e-5
+    torch.testing.assert_close(routes[0], baseline, atol=1e-5, rtol=1e-5)
+    assert not torch.equal(routes[0], routes[1])
+    assert_isolated(model, ids, 10)
+    model.set_inner_routes(None)
+    assert torch.equal(model(ids).logits, baseline)
+    with pytest.raises(ValueError):
+        model.set_inner_routes("inner4")
+
+
+def test_six_route_choices() -> None:
+    from quijote_x.inner_routes import select_routes
+
+    logits = torch.tensor(
+        [[5.0, 4.0, 3.0, 2.0, 1.0], [5.0, 4.0, 3.8, 2.0, 1.0]]
+    ).repeat(6, 1)
+    ids, weights = select_routes(
+        logits, logits.sigmoid(), torch.zeros(5), 2, "inner6", 4
+    )
+    active = [row[w > 0].tolist() for row, w in zip(ids, weights, strict=True)]
+    assert (
+        active
+        == [[0, 1]] * 2
+        + [[0, 2]] * 2
+        + [[0, 1], [0, 2]]
+        + [[0, 1, 2]] * 2
+        + [[0, 1, 2, 3]] * 2
+        + [[0]] * 2
+    )
+    torch.testing.assert_close(weights.sum(-1), torch.ones(12))
