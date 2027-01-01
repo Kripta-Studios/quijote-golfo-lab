@@ -2,9 +2,26 @@
 
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TypeVar
+
+_T = TypeVar("_T")
+
+
+def _retry_access(operation: Callable[[], _T]) -> _T:  # noqa: UP047 - lab uses Python 3.11
+    """Windows can deny access while another handle finishes closing."""
+    for delay in (0.025, 0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(delay)
+    return operation()
+
+
+def _owner(path: Path) -> str:
+    return _retry_access(lambda: path.read_text(encoding="ascii")).strip()
 
 
 def find_lab_root(start: Path | None = None) -> Path:
@@ -58,29 +75,29 @@ def _guard(path: Path) -> Iterator[None]:
 def gpu_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     pid = str(os.getpid())
+    pending = path.with_suffix(path.suffix + ".pending")
     while True:
         with _guard(path):
             try:
-                owner = path.read_text(encoding="ascii").strip()
+                owner = _owner(path)
             except FileNotFoundError:
                 owner = ""
             # Legacy writers briefly publish an empty file. Never steal it.
             if owner.isdecimal() and 0 < int(owner) < 2**31 and not _alive(int(owner)):
-                path.unlink(missing_ok=True)
+                _retry_access(lambda: path.unlink(missing_ok=True))
             if not path.exists():
-                pending = path.with_suffix(path.suffix + ".pending")
-                pending.write_text(pid, encoding="ascii")
+                _retry_access(lambda: pending.write_text(pid, encoding="ascii"))
                 try:
-                    os.link(pending, path)  # publish complete PID, no overwrite
+                    _retry_access(lambda: os.link(pending, path))
                     break
                 except FileExistsError:
                     pass
                 finally:
-                    pending.unlink()
+                    _retry_access(pending.unlink)
         time.sleep(0.25)
     try:
         yield
     finally:
         with _guard(path):
-            if path.read_text(encoding="ascii") == pid:
-                path.unlink()
+            if _owner(path) == pid:
+                _retry_access(path.unlink)

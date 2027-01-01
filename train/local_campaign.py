@@ -2,9 +2,12 @@
 
 import argparse
 import json
+import os
+import shutil
 import statistics
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from quijote_x.gpu_lock import find_lab_root, gpu_lock
@@ -131,13 +134,23 @@ def official(root: Path) -> None:
         import verificar
 
         checkpoint = final / "ck_100"
-        custom = verificar.preparar_modelo(checkpoint, codigo_revisado=True)
+        # preparar_modelo replaces tokenizer files. Check its output in isolation
+        # and evaluate the unchanged export only if the two tokenizers agree.
+        with TemporaryDirectory(dir=final) as scratch:
+            prepared = shutil.copytree(checkpoint, Path(scratch) / "ck_100")
+            custom = verificar.preparar_modelo(prepared, codigo_revisado=True)
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                if read(checkpoint / name) != read(prepared / name):
+                    raise ValueError(f"Official tokenizer differs in {name}")
         count = verificar.contar_parametros(checkpoint)
         if not custom or count <= 0:
             raise RuntimeError("Unexpected verifier result")
         output = final / "lm_eval"
         output.mkdir(exist_ok=False)
-        score = verificar.evaluar(checkpoint, output, con_codigo=True, lote="1")
+        # evaluar launches lm_eval from PROYECTO. A short relative path keeps
+        # the generated result filename within the Windows path limit.
+        model_path = Path(os.path.relpath(checkpoint, verificar.PROYECTO))
+        score = verificar.evaluar(model_path, output, con_codigo=True, lote="1")
         result.write_text(
             json.dumps({"elements": count, "official": score}, ensure_ascii=False),
             encoding="utf-8",

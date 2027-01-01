@@ -195,3 +195,56 @@ def test_selection_uses_passed_pillars() -> None:
     assert decisions(close, metrics[:3], None)["check_m0"]
     metrics[1][0]["dead_experts_cnt"] = 1
     assert decisions(scores, metrics, 0.02)["winner"] is None
+
+
+def test_official_verifier_keeps_checkpoint_read_only(tmp_path, monkeypatch) -> None:
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from train.local_campaign import ARMS, official
+
+    base = tmp_path / "artifacts/train"
+    final = base / ARMS[-1]
+    checkpoint = final / "ck_100"
+    for cut in ("ck_050", "ck_075", "ck_100", "pre_soup"):
+        (final / cut).mkdir(parents=True)
+        (final / cut / "val_rows.json").write_text("{}")
+    (base / "session7.json").write_text('{"winner":"m1"}')
+    (checkpoint / "tokenizer.json").write_text("{}")
+    config = checkpoint / "tokenizer_config.json"
+    config.write_text('{ "bos_token": "<bos>" }')
+    (checkpoint / "model.safetensors").write_bytes(b"fixture")
+    project = tmp_path / "parametro-golfo"
+    project.mkdir()
+    calls = []
+
+    def prepare(path, codigo_revisado):
+        assert codigo_revisado and path != checkpoint
+        assert (path / "model.safetensors").read_bytes() == b"fixture"
+        (path / "tokenizer_config.json").write_text('{"bos_token":"<bos>"}')
+        return True
+
+    def score(path, output, con_codigo, lote):
+        assert (project / path).resolve() == checkpoint
+        assert output.is_dir() and con_codigo and lote == "1"
+        assert (base.parent / "gpu.lock").is_file()
+        calls.append(path)
+        return {"es": 1.1}
+
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(
+        sys.modules,
+        "verificar",
+        SimpleNamespace(
+            preparar_modelo=prepare,
+            contar_parametros=lambda path: 100,
+            evaluar=score,
+            PROYECTO=project,
+        ),
+    )
+    official(tmp_path)
+    official(tmp_path)
+    assert len(calls) == 1
+    assert config.read_text() == '{ "bos_token": "<bos>" }'
+    assert json.loads((final / "official.json").read_text())["elements"] == 100
