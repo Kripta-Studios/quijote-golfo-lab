@@ -68,6 +68,8 @@ class FullTwoSidedSOAP(_MixedOptimizer):
         weight_decay: float = 0.1,
         freq: int = 10,
     ):
+        if freq < 1:
+            raise ValueError("SOAP frequency must be positive")
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "freq": freq})
         self.soap_cond = torch.tensor(0.0)
 
@@ -414,6 +416,7 @@ def build_optimizers(
     golfo: bool = False,
     *,
     inserted: set[Tensor] | None = None,
+    soap_freq: int = 10,
 ) -> dict[str, Optimizer]:
     """Partition by identity, including tied embeddings and train-only projectors."""
     # Each tuple is (optimizer, Mini LR, Golfo LR, first WD, repeated WD).
@@ -498,7 +501,7 @@ def build_optimizers(
         groups[key].append(group)
     opts: dict[str, Optimizer] = {}
     if "soap" in groups:
-        opts["soap"] = FullTwoSidedSOAP(groups["soap"])
+        opts["soap"] = FullTwoSidedSOAP(groups["soap"], freq=soap_freq)
     if "muon" in groups:
         opts["muon"] = NorMuonPolarExpress3D(groups["muon"])
     if "ademamix" in groups:
@@ -536,7 +539,8 @@ def _floating_state(model: nn.Module) -> dict[str, Tensor]:
 class WSDSCooldownSoupAndEMA:
     """Update after each step. Fold the three snapshots into one running sum."""
 
-    def __init__(self, golfo: bool = False):
+    def __init__(self, golfo: bool = False, *, cpu_offload: bool = True):
+        self.cpu_offload = cpu_offload
         self.batches = (32, 64, 96) if golfo else (24, 48, 64)
         self.ema: dict[str, Tensor] = {}
         self.snapshots: dict[str, Tensor] = {}
@@ -586,21 +590,22 @@ class WSDSCooldownSoupAndEMA:
             if self.progress < at <= u
         )
         for name, value in state.items():
-            current = value.float()
+            current = value.cpu().float() if self.cpu_offload else value.float()
             if name not in self.ema:
                 self.ema[name] = current.clone()
                 self.snapshots[name] = current * weight
             else:
-                self.ema[name].lerp_(current, 0.005)
+                self.ema[name].add_((current - self.ema[name]) * 0.005)
                 if weight:
-                    self.snapshots[name].add_(current, alpha=weight)
+                    self.snapshots[name].add_(current * weight)
         self.progress = u
 
     @torch.no_grad()
     def teacher(self, model: nn.Module, *args: Any, **kwargs: Any) -> Any:
         modes = {module: module.training for module in model.modules()}
         checkpointing = getattr(model, "gradient_checkpointing", None)
-        state = {k: self.ema[k].to(v) for k, v in _floating_state(model).items()}
+        state = _floating_state(model)
+        originals: dict[str, Tensor] = {}
         try:
             if checkpointing is not None:
                 model.gradient_checkpointing = False
@@ -609,8 +614,17 @@ class WSDSCooldownSoupAndEMA:
                 if hasattr(module, "_tiled"):
                     # Avoid 64-row padding without enabling dropout or BN in children.
                     module.training = True
-            return torch.func.functional_call(model, state, args, kwargs)
+            if self.cpu_offload:
+                # Swap in place between graphs. A second model would defeat offload.
+                for name, value in state.items():
+                    originals[name] = value.to("cpu", copy=True)
+                    value.copy_(self.ema[name].to(dtype=value.dtype))
+                return model(*args, **kwargs)
+            weights = {k: self.ema[k].to(v) for k, v in state.items()}
+            return torch.func.functional_call(model, weights, args, kwargs)
         finally:
+            for name, original in originals.items():
+                state[name].copy_(original)
             if checkpointing is not None:
                 model.gradient_checkpointing = checkpointing
             for module, training in modes.items():
@@ -639,9 +653,9 @@ class WSDSCooldownSoupAndEMA:
     def apply_soup(self, model: nn.Module) -> None:
         assert self.progress >= 0.95, "Missing cooldown snapshots"
         for name, value in _floating_state(model).items():
-            value.copy_(
-                value.float() * 0.45 + self.ema[name] * 0.25 + self.snapshots[name]
-            )
+            current = value.cpu().float() if self.cpu_offload else value.float()
+            mixed = current * 0.45 + self.ema[name] * 0.25 + self.snapshots[name]
+            value.copy_(mixed.to(dtype=value.dtype))
 
     def state_dict(self) -> dict:
         return {"ema": self.ema, "snapshots": self.snapshots, "progress": self.progress}

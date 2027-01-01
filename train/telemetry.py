@@ -62,7 +62,9 @@ def step_optimizer(
                 rows = p.grad.coalesce().indices()[0]
             else:
                 rows = None
-            views.append((p, rows, p.detach().clone() if rows is None else p[rows]))
+            before = p if rows is None else p[rows]
+            views.append((p, rows, before.to("cpu", copy=True)))
+            del before
     if touched is None:
         opt.step()
     else:
@@ -70,7 +72,10 @@ def step_optimizer(
     if not views:
         return None
     delta = torch.stack(
-        [((p if r is None else p[r]).float() - v.float()).norm() for p, r, v in views]
+        [
+            ((p if r is None else p[r]).cpu().float() - v.float()).norm()
+            for p, r, v in views
+        ]
     )
     base = torch.stack([v.float().norm() for _, _, v in views])
     return float(delta.norm() / base.norm().clamp_min(1e-12))

@@ -1,9 +1,10 @@
 """Two-stream Quijote-X causal LM with a single shared Chorus read."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
 import torch
 from torch import Tensor, nn
@@ -22,6 +23,19 @@ from .tri_sparse import TriSparseBlock
 class QuijoteXOutput(CausalLMOutput):
     hidden_cpl: Tensor | None = None
     h_out: Tensor | None = None
+    cpl_stream: Tensor | None = None
+
+
+class _Replay(ExitStack):
+    """Gradient probes and backward may each replay the same layer."""
+
+    def __init__(self, layer: "QuijoteXLayer") -> None:
+        super().__init__()
+        self.layer = layer
+
+    def __enter__(self) -> Self:
+        self.enter_context(self.layer._recompute())
+        return self
 
 
 class QuijoteXLayer(nn.Module):
@@ -77,7 +91,7 @@ class QuijoteXLayer(nn.Module):
                 current.copy_(original)
 
     def checkpoint_context(self):
-        return nullcontext(), self._recompute()
+        return nullcontext(), _Replay(self)
 
 
 class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
@@ -219,6 +233,8 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
                     sources[target] = h
             if states is not None:
                 states.append(h.mean(2))
+            if i == cpl_idx:
+                cpl_stream = h
             if i + 1 in depths or i == cpl_idx:
                 taps[i + 1] = h.mean(2)
         h_out = self.readout(h.mean(2), *(taps[depth] for depth in depths))
@@ -237,6 +253,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
             hidden_states=tuple(states) if states is not None else None,
             hidden_cpl=taps[cpl_idx + 1] if hidden else None,
             h_out=h_out if hidden else None,
+            cpl_stream=cpl_stream if return_hidden else None,
         )
         if return_dict is False or (
             return_dict is None and not self.config.use_return_dict

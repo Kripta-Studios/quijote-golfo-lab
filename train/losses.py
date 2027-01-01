@@ -289,6 +289,7 @@ class CPLInfoNCEWeakSIGRegLoss(nn.Module):
     def forward(
         self, h: Tensor, x: Tensor, step: int, u: float, doc_id: Tensor | None = None
     ) -> Tensor:
+        self.anchors = 0
         weight = cpl_weight(u)
         phase = step % 4
         if not weight or x.size(1) <= phase + 3:
@@ -316,6 +317,7 @@ class CPLInfoNCEWeakSIGRegLoss(nn.Module):
         z = self.projector(h[:, anchors][valid]).float()
         queries = F.normalize(z)
         ids = docs[valid]
+        self.anchors = len(ids)
         rows = torch.arange(len(ids), device=x.device)
         if len(ids) <= 1024:
             loss = _nce_sum(queries, keys, rows, ids)

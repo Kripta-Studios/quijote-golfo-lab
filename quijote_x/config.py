@@ -215,6 +215,26 @@ class QuijoteXConfig(PretrainedConfig):
         )
 
     @classmethod
+    def proxy_final_20l(cls, **overrides) -> Self:
+        return cls.mini_final(
+            **(
+                {
+                    "mem_slots": 256**2,
+                    "exact_slots": 2**19,
+                    "canonical_slots": 2**18,
+                    "morph_slots": 2**17,
+                }
+                | overrides
+            )
+        )
+
+    @classmethod
+    def proxy_phase_a_12l(cls, **overrides) -> Self:
+        return cls.proxy_final_20l(**overrides)._retain(
+            tuple(cls.mini_phase_a().layer_map)
+        )
+
+    @classmethod
     def tiny_smoke(cls, phase_a: bool = False, **overrides) -> Self:
         preset = cls.mini_phase_a if phase_a else cls.mini_final
         return preset(

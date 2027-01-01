@@ -1,0 +1,162 @@
+import numpy as np
+import pytest
+import torch
+
+from quijote_x.gpu_lock import find_lab_root, gpu_lock
+from train.eval_val_rows import LANGS, paired, summarize
+from train.hybrid_optim import WSDSCooldownSoupAndEMA
+from train.local_smoke import gate
+from train.planning import training_plan
+from train.run_baseline_proxy import BUDGET, PARAMETERS, PRICE, ROWS, baseline
+from train.run_ladder import Rung, recipe
+from train.telemetry import step_optimizer
+
+
+def test_baseline() -> None:
+    with torch.device("meta"):
+        model = baseline()
+    assert model.embed_out.weight is model.gpt_neox.embed_in.weight
+    assert sum(p.numel() for p in model.parameters()) == PARAMETERS == 97638912
+    assert ROWS * PRICE <= BUDGET < (ROWS + 1) * PRICE
+    assert model.config.rotary_pct == 1 and not model.config.use_parallel_residual
+
+
+def test_local_recipes() -> None:
+    for i in range(5):
+        spec = recipe(Rung(f"p30m_m{i}"))
+        assert spec.ppmi == spec.bpe == (i > 0)
+        assert spec.htss == spec.cpl == (i >= 2)
+        assert spec.distalign == spec.fm == (i == 3)
+        cfg, _ = spec.training(4, 101)
+        steps = training_plan(cfg, np.ones(1))
+        assert 0.999 * BUDGET < steps[-1].end <= BUDGET
+        assert steps[0].size == 48
+        if i == 4:
+            assert spec.models()[0].num_hidden_layers == 12
+            assert spec.models()[1].num_hidden_layers == 20
+            assert recipe(spec.rung, parent="m3").fm
+    for parent in ("m0", "m1", "m2", "m3"):
+        spec = recipe(Rung.P50M_WIN_EP2, parent=parent, growth=parent == "m3")
+        cfg, _ = spec.training(4, 101)
+        assert cfg.anti_mem and cfg.ep2_dropout and spec.train_rows == 27300
+        assert sum(s.size for s in training_plan(cfg, np.ones(1))) == 50000
+
+
+def test_paired() -> None:
+    docs = [
+        {
+            "row": i,
+            "bytes": i + 1,
+            "lang": LANGS[i % 4],
+            "domain": "wiki",
+            "bits": 2 * (i + 1),
+            "bpb": 2.0,
+        }
+        for i in range(80)
+    ]
+    new = [dict(d, bits=d["bytes"], bpb=1.0) for d in docs]
+    result = paired(new, docs)
+    assert result["delta"] == result["exclude_top_5"] == -1
+    assert result["p_gt_zero"] == 0 and result["ci95"] == pytest.approx(
+        [-1, -1], abs=1e-14
+    )
+    assert summarize(new)["weighted"] == 1.0
+    with pytest.raises(ValueError):
+        paired(new[::-1], docs)
+
+
+def test_relative_update() -> None:
+    parameters = [torch.nn.Parameter(torch.tensor([v, 2 * v])) for v in (1.0, 3.0, 5.0)]
+    for p in parameters:
+        p.grad = 2 * p.detach()
+    value = step_optimizer(torch.optim.SGD(parameters, lr=0.125), None, True)
+    assert value == pytest.approx(0.25)
+
+
+def test_gate_is_strict() -> None:
+    data = {
+        "tokens_per_s": 3400,
+        "peak_reserved": 10499999999,
+        "skips": 0,
+        "nonfinite": 0,
+        "growth_diff": 0.0,
+        "rel_step_bytes": 99999999,
+        "cpu_offload": True,
+    }
+    assert gate(data)
+    for k, v in {
+        "tokens_per_s": 3399,
+        "peak_reserved": 10500000000,
+        "skips": 1,
+        "nonfinite": 1,
+        "growth_diff": 0.0001,
+        "rel_step_bytes": 100000000,
+        "cpu_offload": False,
+    }.items():
+        assert not gate(dict(data, **{k: v}))
+
+
+def compare_soup(device: str) -> None:
+    model = torch.nn.Linear(32, 64, device=device)
+    cpu = WSDSCooldownSoupAndEMA(cpu_offload=True)
+    native = WSDSCooldownSoupAndEMA(cpu_offload=False)
+    for u in (0.8, 0.85, 0.9, 0.95, 1.0):
+        torch.nn.init.normal_(model.weight)
+        for schedule in (cpu, native):
+            schedule.update(model, u)
+        for a, b in ((cpu.ema, native.ema), (cpu.snapshots, native.snapshots)):
+            for name in a:
+                assert a[name].device.type == "cpu" and torch.equal(
+                    a[name], b[name].cpu()
+                )
+    import copy
+
+    other = copy.deepcopy(model)
+    cpu.apply_soup(model)
+    native.apply_soup(other)
+    assert torch.equal(model.weight, other.weight)
+
+
+def test_offload() -> None:
+    compare_soup("cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_offload_and_telemetry() -> None:
+    with gpu_lock(find_lab_root() / "artifacts/gpu.lock"):
+        torch.cuda.set_per_process_memory_fraction(0.84)
+        compare_soup("cuda")
+        p = torch.nn.Parameter(torch.ones(26_000_000, device="cuda"))
+        opt = torch.optim.SGD([p], lr=0.001)
+        p.grad = torch.ones_like(p)
+        for _ in range(99):
+            step_optimizer(opt, None, False)
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        assert step_optimizer(opt, None, True) > 0
+        assert torch.cuda.max_memory_allocated() - base < 100_000_000
+
+
+def test_selection_uses_passed_pillars() -> None:
+    from train.local_campaign import decisions
+
+    scores = [
+        {"weighted": x, "domains": {"wiki": x, "gazette": x}, "languages": {"eu": x}}
+        for x in (2.0, 1.95, 1.94, 1.93, 1.91, 1.90)
+    ]
+    row = {
+        "router_norm_H": 0.8,
+        "dead_experts_cnt": 0,
+        "grad_cos_aux_ntp": 0.0,
+        "snis_ess_eu": 0.5,
+        "skips": 0,
+        "growth_diff": 0.0,
+    }
+    metrics = [[row.copy()] for _ in scores]
+    result = decisions(scores, metrics, 0.02)
+    assert result["parent"] == "m3" and result["winner"] == "m4"
+    assert decisions(scores, metrics, 0.04)["winner"] == "m3"
+    metrics[3][0]["grad_cos_aux_ntp"] = -0.06
+    assert decisions(scores, metrics, 0.02)["winner"] == "m1"
+    metrics[1][0]["dead_experts_cnt"] = 1
+    assert decisions(scores, metrics, 0.02)["winner"] is None

@@ -48,9 +48,16 @@ class Config:
     anti_mem: bool = True
     ep2_dropout: bool = True
     rung: str = ""
+    grad_ckpt: bool = True
+    soap_freq: int = 10
+    vram_fraction: float | None = None
+    cpu_offload: bool | None = None
+    flop_audit_every: int = 0
 
     @property
     def limit(self) -> int:
+        if self.rung.startswith(("p30m_", "p50m_")):
+            return self.budget
         cap = 1_194_000_000_000_000_000 if self.golfo else 298_900_000_000_000_000
         return min(cap, self.budget * 9965 // 10000)
 

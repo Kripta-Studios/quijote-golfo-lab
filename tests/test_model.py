@@ -143,12 +143,11 @@ def test_configured_rms_norm_epsilon():
 
 
 @pytest.mark.parametrize("sparse_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_grouped_expert_amp(sparse_dtype):
     from quijote_x.gpu_lock import find_lab_root
 
     with gpu_lock(find_lab_root(Path(__file__)) / "artifacts/gpu.lock"):
-        if not torch.cuda.is_available():
-            pytest.skip("requires CUDA")
         torch.manual_seed(101)
         config = Config.tiny_smoke(phase_a=True, use_grouped_mm=True, m_exp=16)
         model = Model(config).cuda().train()

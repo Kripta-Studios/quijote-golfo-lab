@@ -18,7 +18,11 @@ from .chorus_engram import hash_ngrams, tokenizer_tables
 from .config import QuijoteXConfig
 
 SHARD = "train-00000-of-00004.parquet"
-PRESETS = {"mini": QuijoteXConfig.mini_final, "golfo": QuijoteXConfig.golfo_final}
+PRESETS = {
+    "proxy100k": QuijoteXConfig.proxy_p100k,
+    "mini": QuijoteXConfig.mini_final,
+    "golfo": QuijoteXConfig.golfo_final,
+}
 VOCAB_SIZE = 16384
 BUCKET_BITS = 5
 BUCKETS = 1 << BUCKET_BITS
@@ -26,7 +30,7 @@ Rows = NDArray[np.uint16]
 Keys = NDArray[np.uint64]
 
 
-def train_rows(shard: Path) -> Iterator[Rows]:
+def train_rows(shard: Path, limit: int | None = None) -> Iterator[Rows]:
     if shard.resolve().name != SHARD:
         raise ValueError(f"Expected train shard {SHARD}")
     parquet = pq.ParquetFile(shard)
@@ -37,7 +41,15 @@ def train_rows(shard: Path) -> Iterator[Rows]:
         tokens = rows.flatten().to_numpy().reshape(len(rows), 1001)
         if tokens.dtype != np.uint16 or tokens.max() >= VOCAB_SIZE:
             raise ValueError("Expected 14-bit token IDs stored as uint16")
-        yield tokens
+        if limit is None:
+            yield tokens
+        else:
+            yield tokens[:limit]
+            limit -= len(rows)
+            if limit <= 0:
+                return
+    if limit:
+        raise ValueError("Incomplete training prefix")
 
 
 def ngrams(rows: Rows) -> Iterator[tuple[Keys, Rows]]:
@@ -51,9 +63,9 @@ def ngrams(rows: Rows) -> Iterator[tuple[Keys, Rows]]:
         yield key[valid], rows[:, n:][valid]
 
 
-def partition(shard: Path, folder: Path) -> None:
+def partition(shard: Path, folder: Path, limit: int | None = None) -> None:
     """Keep all occurrences of each context together for exact external counting."""
-    for batch, rows in enumerate(train_rows(shard)):
+    for batch, rows in enumerate(train_rows(shard, limit)):
         for keys, targets in ngrams(rows):
             bucket = (
                 (keys * np.uint64(0x9E3779B97F4A7C15)) >> (64 - BUCKET_BITS)
@@ -216,7 +228,12 @@ def save_initialization(
     save_file(
         {"exact.weight": exact, "canonical.weight": canonical},
         output,
-        metadata={"source": SHARD, "contexts": str(len(keys)), "seed": str(seed)},
+        metadata={
+            "source": SHARD,
+            "preset": preset,
+            "contexts": str(len(keys)),
+            "seed": str(seed),
+        },
     )
 
 
@@ -233,7 +250,7 @@ def main() -> None:
     output.parent.mkdir(exist_ok=True, parents=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         folder = Path(tmp)
-        partition(args.shard, folder)
+        partition(args.shard, folder, 100_000 if args.preset == "proxy100k" else None)
         contexts = top_contexts(folder, 500_000)
         matrix = positive_pmi(count_matrix(folder, contexts))
     print(f"PPMI {matrix.shape}, {matrix.nnz:,} positive entries", flush=True)

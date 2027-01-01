@@ -7,12 +7,17 @@ from torch import Tensor, nn
 from .config import DEFAULT_RMS_NORM_EPS, QuijoteXConfig
 
 
+class RMSNorm(nn.RMSNorm):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, self.normalized_shape, self.weight.to(x.dtype), self.eps)
+
+
 class CleanCLBSublayer(nn.Module):
     def __init__(
         self, d: int, stream: int, *, eps: float = DEFAULT_RMS_NORM_EPS
     ) -> None:
         super().__init__()
-        self.norm = nn.RMSNorm(d, eps=eps)
+        self.norm = RMSNorm(d, eps=eps)
         self.read_logits = nn.Parameter(torch.zeros(2))
         self.a = nn.Parameter(torch.zeros(()))
         self.beta = nn.Parameter(torch.tensor([1.0 - stream, float(stream)]))
@@ -71,8 +76,8 @@ class HybridAttention(nn.Module):
         self.W_k = nn.Linear(d, self.n_kv * self.head_dim, bias=False)
         self.W_v = nn.Linear(d, self.n_kv * self.head_dim, bias=False)
         self.W_o = nn.Linear(d, d, bias=False)
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.lambda_v = nn.Parameter(torch.tensor(0.5)) if layer_idx else None
 
     def _rope(self, q: Tensor, k: Tensor, doc_ids: Tensor) -> tuple[Tensor, Tensor]:
@@ -226,9 +231,9 @@ class SplineKAN7SwiGLU(nn.Module):
 class ReadoutSkip(nn.Module):
     def __init__(self, d: int, *, eps: float = DEFAULT_RMS_NORM_EPS) -> None:
         super().__init__()
-        self.norm_3q = nn.RMSNorm(d, eps=eps)
-        self.norm_half = nn.RMSNorm(d, eps=eps)
-        self.norm = nn.RMSNorm(d, eps=eps)
+        self.norm_3q = RMSNorm(d, eps=eps)
+        self.norm_half = RMSNorm(d, eps=eps)
+        self.norm = RMSNorm(d, eps=eps)
         self.eta = nn.Parameter(torch.zeros(2))
         self.lambda_back = nn.Parameter(torch.zeros(()))
 

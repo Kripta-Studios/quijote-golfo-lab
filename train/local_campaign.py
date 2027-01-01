@@ -1,0 +1,274 @@
+"""Persist the paired scoreboard, decisions and one final reporting-only evaluation."""
+
+import argparse
+import json
+import statistics
+import sys
+from pathlib import Path
+from typing import Any
+
+from quijote_x.gpu_lock import find_lab_root, gpu_lock
+from train.eval_val_rows import paired
+from train.local_smoke import gate
+
+ARMS = (
+    "p30m_arm0_baseline",
+    "p30m_arm1_m0",
+    "p30m_arm2_m1",
+    "p30m_arm3_m2",
+    "p30m_arm4_m3",
+    "p30m_arm5_m4",
+    "p50m_win_ep2",
+)
+NAMES = ("Dense", "M0", "M1", "M2", "M3", "M4", "Winner Ep2")
+Record = dict[str, Any]
+
+
+def read(path: Path) -> Record:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def logs(path: Path) -> list[Record]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def decisions(
+    scores: list[Record], metrics: list[list[Record]], growth_spike: float | None
+) -> Record:
+    checks = {}
+    evidence = {}
+    parent = "m2"
+    winner = None
+    if len(scores) > 1:
+        last = metrics[1][-1]
+        evidence.update(entropy=last["router_norm_H"], dead=last["dead_experts_cnt"])
+        checks["G1"] = (
+            scores[1]["weighted"] - scores[0]["weighted"] <= -0.015
+            and last["dead_experts_cnt"] == 0
+            and last["router_norm_H"] >= 0.75
+        )
+    if len(scores) > 2:
+        checks["G2"] = scores[2]["weighted"] - scores[1]["weighted"] <= -0.006
+    if len(scores) > 3:
+        cosines = [
+            r["grad_cos_aux_ntp"]
+            for r in metrics[3]
+            if r["grad_cos_aux_ntp"] is not None
+        ]
+        evidence["mean_grad_cos"] = statistics.mean(cosines) if cosines else None
+        checks["G3"] = (
+            bool(cosines)
+            and evidence["mean_grad_cos"] >= -0.05
+            and scores[3]["weighted"] - scores[2]["weighted"] <= -0.003
+        )
+    if len(scores) > 4:
+        changes = [
+            scores[4][group][key] - scores[3][group][key]
+            for group, key in (
+                ("domains", "wiki"),
+                ("domains", "gazette"),
+                ("languages", "eu"),
+            )
+        ]
+        ess = [r["snis_ess_eu"] for r in metrics[4] if r["snis_ess_eu"] is not None]
+        evidence.update(
+            wiki_gazette_eu=changes,
+            min_eu_ess=min(ess, default=None),
+            skips=metrics[4][-1]["skips"],
+        )
+        checks["G4"] = (
+            max(changes) <= -0.010
+            and min(ess, default=0) >= 0.15
+            and not metrics[4][-1]["skips"]
+        )
+        if checks["G4"] and scores[4]["weighted"] < scores[3]["weighted"]:
+            parent = "m3"
+    if len(scores) > 5:
+        diff = metrics[5][-1]["growth_diff"]
+        evidence.update(growth_diff=diff, loss_spike=growth_spike)
+        checks["G5"] = (
+            scores[5]["weighted"] - scores[4 if parent == "m3" else 3]["weighted"]
+            <= -0.0025
+            and diff == 0
+            and growth_spike is not None
+            and growth_spike <= 0.03
+        )
+        if checks["G1"]:
+            winner = "m0"
+            if checks["G2"]:
+                winner = "m1"
+                if checks["G3"]:
+                    winner = "m4" if checks["G5"] else parent
+    return {"gates": checks, "evidence": evidence, "parent": parent, "winner": winner}
+
+
+def official(root: Path) -> None:
+    base = root / "artifacts/train"
+    final = base / ARMS[-1]
+    result = final / "official.json"
+    if result.exists():
+        return
+    if not read(base / "session7.json")["winner"]:
+        raise ValueError("No locked winner")
+    for folder in ("ck_050", "ck_075", "ck_100", "pre_soup"):
+        read(final / folder / "val_rows.json")
+    sys.path.insert(0, str(root / "parametro-golfo/leaderboard"))
+    with gpu_lock(root / "artifacts/gpu.lock"):
+        import verificar
+
+        checkpoint = final / "ck_100"
+        custom = verificar.preparar_modelo(checkpoint, codigo_revisado=True)
+        count = verificar.contar_parametros(checkpoint)
+        if not custom or count <= 0:
+            raise RuntimeError("Unexpected verifier result")
+        output = final / "lm_eval"
+        output.mkdir(exist_ok=False)
+        score = verificar.evaluar(checkpoint, output, con_codigo=True, lote="1")
+        result.write_text(
+            json.dumps({"elements": count, "official": score}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+
+def report(root: Path, smoke: Path) -> None:
+    base = root / "artifacts/train"
+    g0 = read(smoke / "gate.json")
+    if not gate(g0):
+        raise ValueError("G0 failed")
+    old = read(base / "s5-proxy_p100k/proof.json")
+    lines = [
+        "# Session 7 · Local Phase 1",
+        "",
+        f"{g0['device']} · PyTorch {g0['torch']} · seed 101 · eager BF16 autocast. Decimal GB.",
+        "",
+        "| Run | tok/s | allocated GB | reserved GB |",
+        "|---|---:|---:|---:|",
+        f"| S5 proxy, B=1 | {old['tokens_per_second']:.3f} | {old['peak_allocated_bytes'] / 1e9:.6f} | {old['peak_reserved_bytes'] / 1e9:.6f} |",
+        f"| G0 M1, B=48, mb=8 | {g0['tokens_per_s']:.3f} | {g0['peak_allocated'] / 1e9:.6f} | {g0['peak_reserved'] / 1e9:.6f} |",
+        "",
+        (
+            f"G0 passed. The observed ratio is {g0['tokens_per_s'] / old['tokens_per_second']:.3f}× across different batch sizes. "
+            f"Skips {g0['skips']}, nonfinite {g0['nonfinite']}, growth difference {g0['growth_diff']}, "
+            f"G2 telemetry control {g0['rel_step_bytes']} bytes. CPU EMA and snapshots at u=0.80."
+        ),
+        "",
+        "## Fixed validation",
+        "",
+        (
+            "Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and EOS. "
+            "The longest segment labels each row. Language weights are ES 40%, CA/GL/EU 20% each. "
+            "The proxy statistics use only rows 0–99999. The final stream wraps after 27300 rows."
+        ),
+        "",
+        "| Arm | Tokens | Charged FLOPs | Routed FLOPs | tok/s | Peak GB | Weighted BPB | Pooled BPB | Skips |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    scores, metrics, comparisons = [], [], {}
+    spike = None
+    for i, arm in enumerate(ARMS):
+        folder = base / arm
+        val = folder / "ck_100/val_rows.json"
+        if not val.exists():
+            break
+        score = read(val)
+        summary = read(folder / "resumen.json")
+        log = logs(folder / "metrics.jsonl")
+        timing = logs(folder / "speed.jsonl") if i else log
+        if i == 5:
+            j = next(
+                j for j, r in enumerate(timing) if r["rows"] * 4000 == summary["tokens"]
+            )
+            spike = timing[j + 1]["loss"] - timing[j]["loss"]
+        speed = summary["tokens"] / sum(
+            r["batch"] * 1000 / r["tokens_per_s"] for r in timing
+        )
+        routed = summary.get("flops_ext_audit_cum", "—")
+        lines.append(
+            f"| {NAMES[i]} | {summary['tokens']} | {summary['flops']} | {routed} | {speed:.2f} | {max(r['peak_reserved'] for r in timing) / 1e9:.4f} | {score['weighted']:.7f} | {score['unweighted']:.7f} | {summary['skips']} |"
+        )
+        for j, other in enumerate(scores):
+            comparisons[f"{NAMES[i]} vs {NAMES[j]}"] = paired(
+                score["documents"], other["documents"]
+            )
+        scores.append(score)
+        metrics.append(log)
+    results = decisions(scores, metrics, spike)
+    lines += [
+        "",
+        "Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.",
+        "",
+        "## Paired comparisons",
+        "",
+        "Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. Trim removes the five largest absolute leave-one-out influences.",
+        "",
+        "| Pair | Δ | 95% CI | P(Δ>0) | Excluir top 5 |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for name, p in comparisons.items():
+        low, high = p["ci95"]
+        lines.append(
+            f"| {name} | {1000 * p['delta']:.4f} | [{1000 * low:.4f}, {1000 * high:.4f}] | {p['p_gt_zero']:.4f} | {1000 * p['exclude_top_5']:.4f} |"
+        )
+    lines.extend(["", "## Decisions", ""])
+    if len(scores) == 7:
+        final = base / ARMS[-1]
+        cuts = {
+            k: read(final / k / "val_rows.json")["weighted"]
+            for k in ("ck_050", "ck_075", "ck_100", "pre_soup")
+        }
+        results["evidence"]["cuts"] = cuts
+        results["gates"]["G7"] = cuts["ck_100"] < min(cuts["ck_075"], cuts["pre_soup"])
+        if (final / "official.json").exists():
+            results["verification"] = read(final / "official.json")
+            lines.append(
+                "Official read-only result and verifier count are recorded below."
+            )
+    for key, label in zip(
+        ("G1", "G2", "G3", "G4", "G5", "G7"),
+        (
+            "M0",
+            "UltraMem + Chorus + DFA",
+            "HTSS + CPL",
+            "DistAlign + FM-RHO",
+            "UpLoop",
+            "AntiMem + soup validation",
+        ),
+        strict=True,
+    ):
+        ok = results["gates"].get(key)
+        lines.append(
+            f"- {key} {label} · "
+            + ("pending" if ok is None else "GO" if ok else "KILL")
+        )
+    lines += [
+        "",
+        "G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum logged EU ESS. G5 compares adjacent losses across growth and BPB against the selected parent.",
+        "",
+        "~~~json",
+        json.dumps(results, indent=2, ensure_ascii=False, allow_nan=False),
+        "~~~",
+    ]
+    if results["winner"]:
+        from infra.runpod_launch import plan
+
+        winner = results["winner"]
+        script = plan(rung=winner)
+        (root / "artifacts/runpod/launch_winner.sh").write_bytes(script.encode())
+        lines += [
+            "",
+            f"Selected {winner} for the repeat run. The offline Minigolfo launch plan is in artifacts/runpod/launch_winner.sh.",
+        ]
+    results["pairs"] = comparisons
+    (base / "session7.json").write_text(json.dumps(results, indent=2, allow_nan=False))
+    Path("SESSION7_REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke", type=Path, required=True)
+    parser.add_argument("--official", action="store_true")
+    args = parser.parse_args()
+    lab = find_lab_root()
+    if args.official:
+        official(lab)
+    report(lab, args.smoke)

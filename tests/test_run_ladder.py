@@ -71,7 +71,9 @@ def test_dry_run_needs_no_data_or_gpu(tmp_path, capsys, rung):
         2_000_000
         if rung == "golfo"
         else 100_000
-        if rung.startswith("p100k")
+        if rung.startswith(("p100k", "p30m"))
+        else 27300
+        if rung == "p50m_win_ep2"
         else 500_000
     )
     assert not out.exists()
