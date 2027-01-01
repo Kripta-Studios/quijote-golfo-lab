@@ -298,6 +298,28 @@ def test_active_cancellation_and_rank_three_keys():
     assert (mem.keys_1 != 1).sum() == 2 and (mem.keys_1[1, 3] < 1).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_distill_chunks(dtype: torch.dtype) -> None:
+    s = torch.randn(3, 227, 96, dtype=dtype)
+    s[..., 4] = -torch.inf
+    s.requires_grad_()
+    t = torch.randn_like(s, requires_grad=True)
+    mask = s.isneginf()
+    ref = torch.nn.functional.kl_div(
+        (s.float() / 1.5).log_softmax(-1).masked_fill(mask, 0),
+        (t.detach().float() / 1.5).masked_fill(mask, -torch.inf).softmax(-1),
+        reduction="none",
+    ).sum(-1).mean() * ((0.97 - 0.85) * 1.5**2)
+    actual = WSDSCooldownSoupAndEMA.distill(s, t, 0.85)
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, s)[0],
+        torch.autograd.grad(ref, s)[0],
+        rtol=0,
+        atol=0,
+    )
+
+
 def test_distill_masked_logits():
     student = torch.tensor([[1.0, -torch.inf, 2.0]], requires_grad=True)
     teacher = torch.tensor([[2.0, -torch.inf, 1.0]])

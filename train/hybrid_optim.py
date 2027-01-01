@@ -11,6 +11,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Optimizer
+from torch.utils.checkpoint import checkpoint
 
 Group = dict[str, Any]
 Params = Iterable[Tensor] | Iterable[Group]
@@ -556,6 +557,13 @@ def _floating_state(model: nn.Module) -> dict[str, Tensor]:
     }
 
 
+def _teacher_kl(student_logits: Tensor, teacher_logits: Tensor) -> Tensor:
+    student = (student_logits.float() / 1.5).log_softmax(-1)
+    banned = student.isneginf()
+    teacher = (teacher_logits.float() / 1.5).masked_fill(banned, -torch.inf).softmax(-1)
+    return F.kl_div(student.masked_fill(banned, 0.0), teacher, reduction="none").sum(-1)
+
+
 class WSDSCooldownSoupAndEMA:
     """Update after each step. Fold the three snapshots into one running sum."""
 
@@ -654,20 +662,21 @@ class WSDSCooldownSoupAndEMA:
     def distill(student_logits: Tensor, teacher_logits: Tensor, u: float) -> Tensor:
         if u < 0.82 or u >= 0.97:
             return student_logits.new_zeros(())
-        temperature = 1.5
-        student = (student_logits.float() / temperature).log_softmax(-1)
-        banned = student.isneginf()
-        teacher = (
-            (teacher_logits.detach().float() / temperature)
-            .masked_fill(banned, -torch.inf)
-            .softmax(-1)
-        )
-        student = student.masked_fill(banned, 0.0)
-        return (
-            (0.97 - u)
-            * temperature**2
-            * F.kl_div(student, teacher, reduction="none").sum(-1).mean()
-        )
+        # Keep only BF16 logits across backward, including for masked targets.
+        x = student_logits.reshape(-1, student_logits.size(-1))
+        y = teacher_logits.detach().reshape_as(x)
+        if len(x) <= 256:
+            kl = _teacher_kl(x, y)
+        else:
+            kl = torch.cat(
+                [
+                    checkpoint(
+                        _teacher_kl, s, t, use_reentrant=False, preserve_rng_state=False
+                    )
+                    for s, t in zip(x.split(256), y.split(256), strict=True)
+                ]
+            )
+        return (0.97 - u) * 1.5**2 * kl.mean()
 
     @torch.no_grad()
     def apply_soup(self, model: nn.Module) -> None:
