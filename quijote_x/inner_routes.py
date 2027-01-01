@@ -25,8 +25,8 @@ def select_routes(
     Pad shorter routes with zero-weight nulls so one expert call serves all routes.
     """
     n = route_count(mode)
-    width = k + (2 if n == 6 else 1)
-    if k < 2 or width > scores.size(-1):
+    width = k + (2 if n == 6 else 0)
+    if k < 2 or max(k + 1, width) > scores.size(-1):
         raise ValueError("Inner routing requires K >= 2 and enough spare experts")
     ranked = (scores + bias).unflatten(0, (n, -1))
     choices = []

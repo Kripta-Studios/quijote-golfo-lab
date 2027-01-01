@@ -8,6 +8,7 @@ from torch import nn
 
 from .config import QuijoteXConfig
 from .modeling_quijote_x import QuijoteXForCausalLM
+from .tri_sparse import ReverseTaperedLatentMoE
 
 
 @torch.no_grad()
@@ -65,7 +66,16 @@ def uploop_expand(
         )
         moe = clone.sparse.moe
         moe.selected_indices = None
-        moe.router.weight.add_(torch.randn_like(moe.router.weight), alpha=1e-3)
+        if moe.router is not None:
+            moe.router.weight.add_(torch.randn_like(moe.router.weight), alpha=1e-3)
+        else:
+            # Keep the copied experts but derive routing from the destination
+            # layer's seed and position relative to the hash prefix.
+            clone.sparse.moe = (
+                ReverseTaperedLatentMoE(dst, count, layer_idx=i, experts=moe.experts)
+                .to(moe.experts.W_gate)
+                .train(moe.training)
+            )
         memory = clone.sparse.ultramem
         if memory is not None:
             memory.touched_indices = None

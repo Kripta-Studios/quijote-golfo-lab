@@ -678,9 +678,9 @@ class WSDSCooldownSoupAndEMA:
 
     @torch.no_grad()
     def update(self, model: nn.Module, u: float) -> None:
-        self.step += 1
         if u < 0.8:
             return
+        self.step += 1
         rate = max(10 / (self.step + 9), 0.002) if self.fast_ema else 0.005
         state = _floating_state(model)
         weight = sum(

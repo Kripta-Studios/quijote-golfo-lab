@@ -23,18 +23,18 @@ class MHCLite(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(5, 2 * d))
         self.alpha = nn.Parameter(torch.full((3,), 0.01))
-        # The bias is inside the alpha scaling. The initial effective logit is +4.
-        self.bias = nn.Parameter(torch.tensor([0.0, 0.0, 0.0, 0.0, 400.0]))
+        self.bias = nn.Parameter(torch.tensor([0.0, 0.0, 0.0, 0.0, 4.0]))
         self.growth = nn.Parameter(torch.ones(()))
 
     def forward(self, h: Tensor) -> Gates:
         z = F.rms_norm(h.flatten(-2), (self.weight.size(1),), eps=self.eps)
-        logits = F.linear(z, self.weight).float() + self.bias
-        pre, post, res = logits.split((2, 2, 1), -1)
+        raw = F.linear(z, self.weight).float()
+        pre, post, res = raw.split((2, 2, 1), -1)
+        b_pre, b_post, b_res = self.bias.split((2, 2, 1))
         return (
-            (self.alpha[0] * pre).sigmoid(),
-            2 * (self.alpha[1] * post).sigmoid(),
-            (self.alpha[2] * res).sigmoid(),
+            (self.alpha[0] * pre + b_pre).sigmoid(),
+            2.0 * (self.alpha[1] * post + b_post).sigmoid(),
+            (self.alpha[2] * res + b_res).sigmoid(),
         )
 
     def write(self, h: Tensor, y: Tensor, gates: Gates) -> Tensor:

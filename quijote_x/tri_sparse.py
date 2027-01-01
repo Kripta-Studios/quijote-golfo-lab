@@ -80,7 +80,12 @@ class Experts(nn.Module):
 
 class ReverseTaperedLatentMoE(nn.Module):
     def __init__(
-        self, config: QuijoteXConfig, num_experts: int, *, layer_idx: int = 0
+        self,
+        config: QuijoteXConfig,
+        num_experts: int,
+        *,
+        layer_idx: int = 0,
+        experts: Experts | None = None,
     ) -> None:
         super().__init__()
         self.num_experts = num_experts
@@ -103,13 +108,21 @@ class ReverseTaperedLatentMoE(nn.Module):
                 .indices
             )
             self.register_buffer("tid2eid", table.to(device))
-            self.experts = Experts(num_experts, config.l_lat, config.m_exp)
+            self.experts = (
+                experts
+                if experts is not None
+                else Experts(num_experts, config.l_lat, config.m_exp)
+            )
             return
         self.router = nn.Linear(config.l_lat, num_experts + 16, bias=False)
         self.register_buffer(
             "bias_bal", torch.zeros(num_experts + 16, dtype=torch.float32)
         )
-        self.experts = Experts(num_experts, config.l_lat, config.m_exp)
+        self.experts = (
+            experts
+            if experts is not None
+            else Experts(num_experts, config.l_lat, config.m_exp)
+        )
         self.copy_scale = nn.Parameter(torch.ones(4, config.l_lat))
         self.constant = nn.Parameter(torch.empty(4, config.l_lat))
         nn.init.normal_(self.constant, std=0.02)
@@ -161,7 +174,7 @@ class ReverseTaperedLatentMoE(nn.Module):
             scores = (
                 logits.sigmoid()
                 if self.affinity == "sigmoid"
-                else F.softplus(logits).sqrt()
+                else F.softplus(logits).clamp_min(1e-12).sqrt()
             )
             if inner_routes is not None:
                 return select_routes(

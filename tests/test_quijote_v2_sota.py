@@ -210,6 +210,72 @@ def test_inner_mixture_and_pr149(mode: str) -> None:
         model.set_inner_routes("inner4")
 
 
+def test_mhc_identity_survives_ten_adamw_steps() -> None:
+    from quijote_x.blocks import MHCLite
+
+    port = MHCLite(32, eps=1e-6)
+    optim = torch.optim.AdamW(port.parameters(), lr=0.002, weight_decay=0)
+    h = torch.ones(2, 8, 2, 32)
+    for _ in range(10):
+        optim.zero_grad(set_to_none=True)
+        # Deliberately push away from identity on every update.
+        port(h)[2].mean().backward()
+        optim.step()
+    assert port(h)[2].min() > 0.90
+    assert port.bias.abs().max() < 10
+
+
+def test_unselected_extreme_logit_has_finite_router_gradient() -> None:
+    from quijote_x.tri_sparse import ReverseTaperedLatentMoE
+
+    cfg = Config.tiny_smoke(moe_affinity="sqrt_softplus", moe_top_k=2)
+    moe = ReverseTaperedLatentMoE(cfg, 4)
+    x = torch.zeros(1, cfg.l_lat)
+    x[0, 0] = 1
+    with torch.no_grad():
+        moe.router.weight.zero_()
+        moe.router.weight[:3, 0] = torch.tensor([2.0, 1.0, -200.0])
+    ids, weights = moe.route(x)
+    assert ids.tolist() == [[0, 1]]
+    weights[0, 0].backward()
+    grad = moe.router.weight.grad
+    assert grad.isfinite().all() and grad[2].count_nonzero() == 0
+    assert grad[0, 0] > 0
+
+
+@pytest.mark.parametrize("hashed", [4, 5])
+@torch.no_grad()
+def test_growth_at_hash_boundary(hashed: int) -> None:
+    from quijote_x.uploop import uploop_expand
+
+    initial = Config.tiny_smoke(phase_a=True, hash_route_layers=hashed)
+    final = Config.tiny_smoke(hash_route_layers=hashed)
+    model = Model(initial).eval()
+    ids = torch.arange(2, 18).reshape(2, 8)
+    before = model(ids).logits
+    grown, _ = uploop_expand(model, final)
+    assert torch.equal(before, grown(ids).logits)
+    target = Model(final)
+    assert set(grown.state_dict()) == set(target.state_dict())
+    if hashed == 5:
+        assert torch.equal(
+            grown.layers[4].sparse.moe.tid2eid, target.layers[4].sparse.moe.tid2eid
+        )
+
+
+def test_inner3_only_dispatches_k_choices() -> None:
+    from quijote_x.inner_routes import select_routes
+
+    logits = torch.tensor([[3.0, 2.0, 1.0]]).repeat(3, 1)
+    ids, weights = select_routes(
+        logits, logits.sigmoid(), torch.zeros(3), 2, "inner3", 2
+    )
+    assert ids.tolist() == [[0, 1], [0, 2], [0, 1]]
+    assert (weights > 0).all()
+    with pytest.raises(ValueError):
+        select_routes(logits, logits.sigmoid(), torch.zeros(3), 3, "inner3", 2)
+
+
 def test_six_route_choices() -> None:
     from quijote_x.inner_routes import select_routes
 
@@ -275,7 +341,11 @@ def test_fast_ema_resume() -> None:
     m = torch.nn.Linear(1, 1, bias=False)
     m.weight.data.zero_()
     sched = WSDSCooldownSoupAndEMA(fast_ema=True)
+    for u in (0.0, 0.5, 0.7999):
+        sched.update(m, u)
+    assert sched.step == 0
     sched.update(m, 0.8)
+    assert sched.step == 1
     resumed = WSDSCooldownSoupAndEMA(fast_ema=True)
     resumed.load_state_dict(sched.state_dict())
     m.weight.data.fill_(1)
