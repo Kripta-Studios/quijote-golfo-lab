@@ -60,6 +60,12 @@ Gazette has 15 packed rows. Treat this subset as exploratory.
 
 ## Decisions
 
+**Paused at G2.** M1 v2 was worse on 1986 of 2000 paired rows. The required improvement was 6 mBPB. No later arm, official evaluation or winner launch has run.
+
+M1 v2 crossed the original failure window with no skips. Steps 441 and 442 skipped finite spikes. Step 443 used the emergency update and step 444 restored the scheduled rate. The final reporting window had 87 unused experts, so router utilization still warrants investigation.
+
+The 9.84e15 limit is a ceiling. Whole-row charges and actual routed FLOPs differ, as shown above. The original M0 comparison does not isolate the effect of UltraMem, Chorus and DFA.
+
 - G1 M0 · GO
 - G2 UltraMem + Chorus + DFA · KILL
 - G3 HTSS + CPL · pending
@@ -81,7 +87,16 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "m1_step100_peak_increase_bytes": 0,
     "m1_emergency_steps": [
       443
-    ]
+    ],
+    "m1_skipped_steps": [
+      441,
+      442
+    ],
+    "m1_nonfinite": 0,
+    "m1_max_soap_cond": 202278.5625,
+    "m1_final_dead_experts": 87,
+    "m1_final_router_entropy": 0.8892534341260584,
+    "m1_worse_rows": 1986
   },
   "parent": "m2",
   "winner": null

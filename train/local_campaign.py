@@ -207,6 +207,7 @@ def report(root: Path, smoke: Path) -> None:
     ]
     scores, metrics, comparisons = [], [], {}
     spike = None
+    m1_evidence: Record = {}
     for i, arm in enumerate(ARMS):
         folder = base / arm
         val = folder / "ck_100/val_rows.json"
@@ -228,7 +229,21 @@ def report(root: Path, smoke: Path) -> None:
         if i == 2:
             by_step = {r["step"]: r for r in timing}
             check = by_step[100]["peak_allocated"] - by_step[99]["peak_allocated"]
-            recovery = [r["step"] for r in timing if r.get("emergency")]
+            m1_evidence = {
+                "m1_step100_peak_increase_bytes": check,
+                "m1_emergency_steps": [r["step"] for r in timing if r.get("emergency")],
+                "m1_skipped_steps": log[-1]["skipped_steps"],
+                "m1_nonfinite": summary["nonfinite"],
+                "m1_max_soap_cond": max(r["soap_cond"] for r in timing),
+                "m1_final_dead_experts": log[-1]["dead_experts_cnt"],
+                "m1_final_router_entropy": log[-1]["router_norm_H"],
+                "m1_worse_rows": sum(
+                    a["bits"] > b["bits"]
+                    for a, b in zip(
+                        score["documents"], scores[1]["documents"], strict=True
+                    )
+                ),
+            }
         lines.append(
             f"| {NAMES[i]} | {summary['tokens']} | {summary['flops']} | {routed} | {speed:.2f} | {max(r['peak_reserved'] for r in timing) / 1e9:.4f} | {score['weighted']:.7f} | {score['unweighted']:.7f} | {summary['skips']} |"
         )
@@ -239,10 +254,7 @@ def report(root: Path, smoke: Path) -> None:
         scores.append(score)
         metrics.append(log)
     results = decisions(scores, metrics, spike)
-    if len(scores) > 2:
-        results["evidence"].update(
-            m1_step100_peak_increase_bytes=check, m1_emergency_steps=recovery
-        )
+    results["evidence"].update(m1_evidence)
     lines += [
         "",
         "Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.",
@@ -278,6 +290,25 @@ def report(root: Path, smoke: Path) -> None:
             f"\nGazette has {sum(d['domain'] == 'gazette' for d in scores[0]['documents'])} packed rows. Treat this subset as exploratory."
         )
     lines.extend(["", "## Decisions", ""])
+    if len(scores) == 3 and not results["gates"]["G2"]:
+        lines += [
+            (
+                f"**Paused at G2.** M1 v2 was worse on {m1_evidence['m1_worse_rows']} of 2000 paired rows. "
+                "The required improvement was 6 mBPB. No later arm, official evaluation or winner launch has run."
+            ),
+            "",
+            (
+                "M1 v2 crossed the original failure window with no skips. Steps 441 and 442 skipped finite spikes. "
+                "Step 443 used the emergency update and step 444 restored the scheduled rate. "
+                "The final reporting window had 87 unused experts, so router utilization still warrants investigation."
+            ),
+            "",
+            (
+                "The 9.84e15 limit is a ceiling. Whole-row charges and actual routed FLOPs differ, as shown above. "
+                "The original M0 comparison does not isolate the effect of UltraMem, Chorus and DFA."
+            ),
+            "",
+        ]
     if len(scores) == 7:
         final = base / ARMS[-1]
         cuts = {
