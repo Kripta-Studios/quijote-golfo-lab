@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .blocks import RMSNorm
 from .config import QuijoteXConfig
 
 
@@ -220,7 +221,7 @@ class UnifiedUltraMemV2(nn.Module):
             if config.d_val != config.l_lat
             else nn.Identity()
         )
-        self.norm = nn.RMSNorm(config.l_lat, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(config.l_lat, eps=config.rms_norm_eps)
         self.eta_mem = nn.Parameter(torch.tensor(0.1))
         self.touched_indices: Tensor | None = None
 

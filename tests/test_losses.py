@@ -15,6 +15,29 @@ from train.losses import (
 )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_chunked_ntp_gradient(dtype: torch.dtype) -> None:
+    torch.manual_seed(101)
+    x = torch.randint(2, 95, (3, 191))
+    logits = torch.randn(3, 191, 96, dtype=dtype, requires_grad=True)
+    mask = torch.rand_like(logits) > 0.4
+    mask.scatter_(-1, x.unsqueeze(-1), True)
+    mask[..., :2] = True
+    scores = logits.masked_fill(~mask, -torch.inf)
+    z = torch.logsumexp(scores.float(), -1)
+    nll = z - scores.gather(-1, x.unsqueeze(-1)).squeeze(-1).float()
+    weights = torch.rand_like(z)
+    expected = (nll * weights).mean() + 1e-4 * z.square().mean()
+    actual = CanonicalNTPLoss()(logits, x, x, 0.25, weights, allowed=mask)
+    torch.testing.assert_close(actual.total, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.total, logits)[0],
+        torch.autograd.grad(expected, logits)[0],
+        rtol=0,
+        atol=0,
+    )
+
+
 def test_legal_ntp_eos_reset_and_unweighted_z() -> None:
     logits = torch.tensor(
         [[[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]]], requires_grad=True

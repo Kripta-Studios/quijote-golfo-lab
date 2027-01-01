@@ -20,6 +20,8 @@ FORBIDDEN = re.compile("engram|chorus|hash|ultramem|router|moe_bias", re.IGNOREC
 class _MixedOptimizer(Optimizer):
     """Keep state dtypes independent of parameter dtype across checkpoint loads."""
 
+    cpu_momentum: bool = False
+
     def load_state_dict(self, state_dict: dict) -> None:
         # The default loader casts *every* buffer (including INT8) to weight dtype.
         for saved, current in zip(
@@ -35,7 +37,9 @@ class _MixedOptimizer(Optimizer):
             for idx, p in zip(saved["params"], current["params"], strict=True):
                 if idx in state_dict["state"]:
                     self.state[p] = {
-                        k: v.to(p.device) if isinstance(v, Tensor) else v
+                        k: v.to("cpu" if self.cpu_momentum and k == "m" else p.device)
+                        if isinstance(v, Tensor)
+                        else v
                         for k, v in state_dict["state"][idx].items()
                     }
 
@@ -165,7 +169,15 @@ def _polar_express(x: Tensor) -> tuple[Tensor, Tensor]:
 class NorMuonPolarExpress3D(_MixedOptimizer):
     """Each [expert, out, in] slice owns its normalization and cautious mask."""
 
-    def __init__(self, params: Params, lr: float = 0.018, weight_decay: float = 0.05):
+    def __init__(
+        self,
+        params: Params,
+        lr: float = 0.018,
+        weight_decay: float = 0.05,
+        *,
+        cpu_momentum: bool = False,
+    ):
+        self.cpu_momentum = cpu_momentum
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay})
         self.pe_ortho_err = torch.tensor(0.0)
 
@@ -180,8 +192,15 @@ class NorMuonPolarExpress3D(_MixedOptimizer):
                 s = self.state[p]
                 if not s:
                     experts, out, _ = g.shape
-                    s.update(m=torch.zeros_like(g), v=g.new_zeros(experts, out, 1))
-                momentum = s["m"].lerp_(g, 0.05)
+                    s.update(
+                        m=torch.zeros_like(
+                            g, device="cpu" if self.cpu_momentum else g.device
+                        ),
+                        v=g.new_zeros(experts, out, 1),
+                    )
+                momentum = s["m"].to(g.device).lerp_(g, 0.05)
+                if self.cpu_momentum:
+                    s["m"].copy_(momentum)
                 live = momentum.norm(dim=(-2, -1), keepdim=True) >= 1e-7
                 polar, error = _polar_express(torch.lerp(g, momentum, 0.95))
                 errors.append(torch.where(live, error, 0).amax())
@@ -417,6 +436,7 @@ def build_optimizers(
     *,
     inserted: set[Tensor] | None = None,
     soap_freq: int = 10,
+    cpu_momentum: bool = False,
 ) -> dict[str, Optimizer]:
     """Partition by identity, including tied embeddings and train-only projectors."""
     # Each tuple is (optimizer, Mini LR, Golfo LR, first WD, repeated WD).
@@ -503,7 +523,7 @@ def build_optimizers(
     if "soap" in groups:
         opts["soap"] = FullTwoSidedSOAP(groups["soap"], freq=soap_freq)
     if "muon" in groups:
-        opts["muon"] = NorMuonPolarExpress3D(groups["muon"])
+        opts["muon"] = NorMuonPolarExpress3D(groups["muon"], cpu_momentum=cpu_momentum)
     if "ademamix" in groups:
         opts["ademamix"] = SafeDenseAdEMAMix(groups["ademamix"], total_steps)
     for key in ("router", "aux"):

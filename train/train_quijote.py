@@ -286,9 +286,6 @@ class Trainer:
             self.net.ntp.start_allowed = canonical(
                 torch.ones(1, 1, dtype=torch.long, device=self.device)
             )[0, 0]
-        self.opts = build_optimizers(
-            self.net, len(self.steps), config.golfo, soap_freq=config.soap_freq
-        )
         offload = config.cpu_offload
         if offload is None:
             offload = (
@@ -297,6 +294,13 @@ class Trainer:
                 < 24 * 1024**3
             )
         self.schedule = WSDSCooldownSoupAndEMA(config.golfo, cpu_offload=offload)
+        self.opts = build_optimizers(
+            self.net,
+            len(self.steps),
+            config.golfo,
+            soap_freq=config.soap_freq,
+            cpu_momentum=offload,
+        )
         self.profile = None
         if isinstance(getattr(model, "config", None), QuijoteXConfig):
             if config.grad_ckpt:
@@ -349,6 +353,7 @@ class Trainer:
             len(self.steps),
             self.config.golfo,
             inserted=fresh,
+            cpu_momentum=self.schedule.cpu_offload,
             soap_freq=self.config.soap_freq,
         )
         for key, opt in self.opts.items():

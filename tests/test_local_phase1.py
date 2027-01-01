@@ -126,6 +126,18 @@ def test_cuda_offload_and_telemetry() -> None:
     with gpu_lock(find_lab_root() / "artifacts/gpu.lock"):
         torch.cuda.set_per_process_memory_fraction(0.84)
         compare_soup("cuda")
+        from train.hybrid_optim import NorMuonPolarExpress3D
+
+        p = torch.nn.Parameter(torch.randn(4, 16, 32, device="cuda"))
+        q = torch.nn.Parameter(p.detach().clone())
+        offload = NorMuonPolarExpress3D([p], cpu_momentum=True)
+        resident = NorMuonPolarExpress3D([q])
+        for _ in range(3):
+            p.grad = q.grad = torch.randn_like(p)
+            offload.step()
+            resident.step()
+            assert offload.state[p]["m"].device.type == "cpu"
+            assert torch.equal(p, q)
         p = torch.nn.Parameter(torch.ones(26_000_000, device="cuda"))
         opt = torch.optim.SGD([p], lr=0.001)
         p.grad = torch.ones_like(p)

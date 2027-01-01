@@ -3,6 +3,7 @@
 import math
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -109,6 +110,36 @@ class NTPResult:
     weights: Tensor
 
 
+class _LogPartition(torch.autograd.Function):
+    """Bound FP32 workspaces to 256 token positions even at full vocabulary."""
+
+    @staticmethod
+    def forward(ctx: Any, logits: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:
+        flat = logits.flatten(0, 1)
+        lse = torch.cat(
+            [torch.logsumexp(t.float(), -1) for t in flat.split(256)]
+        ).view_as(targets)
+        ctx.save_for_backward(logits, targets, lse)
+        return lse, logits.gather(-1, targets.unsqueeze(-1)).squeeze(-1).float()
+
+    @staticmethod
+    def backward(ctx: Any, d_lse: Tensor, d_gold: Tensor) -> tuple[Tensor, None]:
+        logits, targets, lse = ctx.saved_tensors
+        grad = torch.empty_like(logits, memory_format=torch.contiguous_format)
+        for x, z, d, out in zip(
+            logits.flatten(0, 1).split(256),
+            lse.reshape(-1, 1).split(256),
+            d_lse.reshape(-1, 1).split(256),
+            grad.flatten(0, 1).split(256),
+            strict=True,
+        ):
+            out.copy_((x.float() - z).exp_().mul_(d))
+        ids = targets.unsqueeze(-1)
+        gold = grad.gather(-1, ids) + d_gold.to(grad.dtype).unsqueeze(-1)
+        grad.scatter_(-1, ids, gold)
+        return grad, None
+
+
 class CanonicalNTPLoss(nn.Module):
     """Use a causal DFA's [B,T,V] legal set after x, with [V] at document reset."""
 
@@ -138,8 +169,8 @@ class CanonicalNTPLoss(nn.Module):
                 raise ValueError("Canonical mask rejected a training target")
             logits = logits.masked_fill(~legal, -torch.inf)
 
-        lse = torch.logsumexp(logits.float(), dim=-1)
-        nll = lse - logits.gather(-1, y.unsqueeze(-1)).squeeze(-1).float()
+        lse, gold = _LogPartition.apply(logits, y)
+        nll = lse - gold
         z_loss = lse.square().mean()
         weights = torch.ones_like(nll) if snis is None else snis
         if reference is not None and u < 0.95:

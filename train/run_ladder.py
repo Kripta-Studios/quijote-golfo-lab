@@ -57,6 +57,7 @@ class Recipe:
     fm: bool
     distalign: bool
     uploop: bool
+    raw_rho: bool = False
 
     @property
     def local(self) -> bool:
@@ -199,6 +200,7 @@ def recipe(rung: Rung, *, parent: str | None = None, growth: bool = False) -> Re
             fm=base == "m3",
             distalign=base == "m3",
             uploop=up,
+            raw_rho=base == "m3",
         )
     proxy = rung.value.startswith("p100k_")
     base = rung == Rung.P100K_BASE
@@ -350,7 +352,7 @@ def run(
     fm = PrefixReference.raw(rows, inputs.phase0) if spec.fm else None
     reference = (
         fm
-        if spec.local
+        if spec.raw_rho
         else PrefixReference.build(rows, alignment)
         if spec.distalign
         else None
@@ -376,7 +378,7 @@ def run(
             tokenizer=inputs.tokenizer,
             config_final=final,
             canonical=dfa.cuda().get_valid_mask if dfa is not None else None,
-            fm=None if spec.local else fm,
+            fm=None if spec.raw_rho else fm,
             reference=reference,
         )
         if spec.total_rows and not spec.local:
@@ -426,12 +428,26 @@ def main(argv: list[str] | None = None) -> None:
     runtime_options(parser)
     parser.add_argument("--parent", choices=("m0", "m1", "m2", "m3"))
     parser.add_argument("--growth", action="store_true")
+    parser.add_argument("--winning-parent", choices=("m0", "m1", "m2", "m3"))
     args = parser.parse_args(argv)
     if args.max_steps is not None and args.max_steps < 1:
         parser.error("--max-steps must be positive")
     from quijote_x.gpu_lock import find_lab_root
 
     spec = recipe(args.rung, parent=args.parent, growth=args.growth)
+    if args.winning_parent:
+        if (
+            spec.rung not in (Rung.M0, Rung.M1, Rung.M2, Rung.M3, Rung.M4)
+            or (spec.rung != Rung.M4 and args.winning_parent != spec.rung.value)
+            or (spec.rung == Rung.M4 and args.winning_parent not in ("m2", "m3"))
+        ):
+            parser.error("Winner and parent do not match")
+        spec = replace(
+            spec,
+            distalign=args.winning_parent == "m3",
+            fm=args.winning_parent == "m3",
+            raw_rho=args.winning_parent == "m3",
+        )
     inputs = Inputs.resolve(spec, args.root or find_lab_root())
     cfg, count = spec.training(args.microbatch, args.seed)
     cfg = runtime_config(cfg, args)

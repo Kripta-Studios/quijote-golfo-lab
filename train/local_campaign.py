@@ -152,6 +152,22 @@ def report(root: Path, smoke: Path) -> None:
             f"G2 telemetry control {g0['rel_step_bytes']} bytes. CPU EMA and snapshots at u=0.80."
         ),
         "",
+        (
+            "The first two attempts ran out of CUDA memory on 500 MiB and 250 MiB allocations. "
+            "G0 passed after chunking the FP32 log partition, casting the UltraMem norm and offloading FP32 Muon momentum between updates. "
+            "The locked CUDA regression checked exact Muon and soup parity and less than 100 MB of extra allocation on a step-100 SGD control. "
+            "The separate G2 control used a zero-LR step on all expert weights. The five-step timing includes the first SOAP refresh and one log step."
+        ),
+        "",
+        "CPU preflight used the full-width 1000-token proxies. The streamed forward and backward counter and analytical totals agreed at both depths.",
+        "",
+        "| Depth | Real expert pairs | FCM | Analytical |",
+        "|---|---:|---:|---:|",
+        *[
+            f"| {depth} | {r['real_pairs']} | {r['measured']} | {r['analytical']} |"
+            for depth, r in read(base / "s7-flops.json").items()
+        ],
+        "",
         "## Fixed validation",
         "",
         (
@@ -209,6 +225,24 @@ def report(root: Path, smoke: Path) -> None:
         lines.append(
             f"| {name} | {1000 * p['delta']:.4f} | [{1000 * low:.4f}, {1000 * high:.4f}] | {p['p_gt_zero']:.4f} | {1000 * p['exclude_top_5']:.4f} |"
         )
+    lines += [
+        "",
+        "## Validation breakdown",
+        "",
+        "| Arm | Bytes | ES | CA | GL | EU | Web | Wiki | Gazette |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for i, score in enumerate(scores):
+        fields = [*score["languages"].values(), *score["domains"].values()]
+        lines.append(
+            f"| {NAMES[i]} | {score['bytes']} | "
+            + " | ".join("—" if x is None else f"{x:.6f}" for x in fields)
+            + " |"
+        )
+    if scores:
+        lines.append(
+            f"\nGazette has {sum(d['domain'] == 'gazette' for d in scores[0]['documents'])} packed rows. Treat this subset as exploratory."
+        )
     lines.extend(["", "## Decisions", ""])
     if len(scores) == 7:
         final = base / ARMS[-1]
@@ -252,8 +286,18 @@ def report(root: Path, smoke: Path) -> None:
         from infra.runpod_launch import plan
 
         winner = results["winner"]
-        script = plan(rung=winner)
-        (root / "artifacts/runpod/launch_winner.sh").write_bytes(script.encode())
+        parent = results["parent"] if winner == "m4" else winner
+        script = plan(rung=winner).replace(
+            '--out "$out"',
+            f'--out "$out" --winning-parent {parent} --anti-mem --ep2-dropout',
+        )
+        package = root / "artifacts/runpod"
+        (package / "launch_winner.sh").write_bytes(script.encode())
+        manifest = package / "volume-mini.txt"
+        entries = manifest.read_text().splitlines()
+        if "artifacts/runpod/launch_winner.sh" not in entries:
+            entries.append("artifacts/runpod/launch_winner.sh")
+            manifest.write_bytes(("\n".join(entries) + "\n").encode())
         lines += [
             "",
             f"Selected {winner} for the repeat run. The offline Minigolfo launch plan is in artifacts/runpod/launch_winner.sh.",
