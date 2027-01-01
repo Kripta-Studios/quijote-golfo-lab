@@ -203,6 +203,14 @@ class FactorEngramInjector(nn.Module):
     def __init__(self, config: "QuijoteXConfig"):
         super().__init__()
         d, c = config.hidden_size, config.d_ch
+        self.engram_v2 = config.engram_v2
+        if self.engram_v2:
+            self.eps = config.rms_norm_eps
+            self.key = nn.Linear(c, d, bias=False)
+            self.value = nn.Linear(c, d, bias=False)
+            self.conv = CausalDepthwiseConv(d, 4)
+            nn.init.zeros_(self.conv.weight)
+            return
         self.conv = CausalDepthwiseConv(c, 4)
         self.hidden = nn.Linear(d, 64, bias=False)
         self.context = nn.Linear(c, 64, bias=False)
@@ -210,6 +218,15 @@ class FactorEngramInjector(nn.Module):
         self.value = nn.Linear(c, d, bias=False)
 
     def forward(self, x: Tensor, chorus: Tensor, doc_ids: Tensor) -> Tensor:
+        if self.engram_v2:
+            d = x.size(-1)
+            h = F.rms_norm(x.float(), (d,), eps=self.eps)
+            key = F.rms_norm(self.key(chorus).float(), (d,), eps=self.eps)
+            dot = (h * key).sum(-1, True) / d**0.5
+            gate = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid()
+            value = self.value(chorus)
+            gated = gate.to(value.dtype) * value
+            return gated + F.silu(self.conv(gated, doc_ids))
         gate = self.gate(self.hidden(x) * self.context(chorus)).sigmoid()
         return gate * self.value(chorus + self.conv(chorus, doc_ids))
 

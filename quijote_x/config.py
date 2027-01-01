@@ -45,6 +45,9 @@ class QuijoteXConfig(PretrainedConfig):
         use_attn_sink: bool = False,
         segmented_attn: bool = False,
         clb_mode: str = "legacy",
+        moe_affinity: str = "sigmoid",
+        hash_route_layers: int = 0,
+        engram_v2: bool = False,
         rms_norm_eps: float = DEFAULT_RMS_NORM_EPS,
         use_grouped_mm: bool = True,
         use_ultramem: bool = True,
@@ -71,7 +74,21 @@ class QuijoteXConfig(PretrainedConfig):
         self.num_key_value_heads = num_key_value_heads
         self.max_position_embeddings = max_position_embeddings
         self.sliding_window = sliding_window
+        if moe_affinity not in ("sigmoid", "sqrt_softplus"):
+            raise ValueError("Invalid MoE affinity")
+        if not 0 <= hash_route_layers <= len(expert_counts):
+            raise ValueError("Invalid number of hash layers")
+        self.moe_affinity = moe_affinity
+        self.hash_route_layers = hash_route_layers
+        self.engram_v2 = engram_v2
         self.expert_counts = list(expert_counts)
+        # Dense prefix layers adopt the width of the first real expert stage.
+        first = next((n for n in expert_counts if n), 0)
+        for i in range(hash_route_layers):
+            count = expert_counts[i] or first
+            if not 1 <= moe_top_k <= count:
+                raise ValueError("Hash routing requires K distinct real experts")
+            self.expert_counts[i] = count
         self.num_hidden_layers = len(expert_counts)
         self.global_layers = list(global_layers)
         self.injection_layers = list(injection_layers)

@@ -218,8 +218,13 @@ def export(model: nn.Module, path: Path, tokenizer: Path | None = None) -> None:
         )
 
 
-def _balance(snis: Tensor, u: float, selected: dict[nn.Module, list[Tensor]]) -> None:
-    gamma = 0.001 * min(1, max(0, (0.95 - u) / 0.15))
+def _balance(
+    snis: Tensor,
+    u: float,
+    selected: dict[nn.Module, list[Tensor]],
+    bias_freeze_u: float = 0.95,
+) -> None:
+    gamma = 0.001 * min(1, max(0, (bias_freeze_u - u) / 0.15))
     for module, parts in selected.items():
         module.selected_indices = torch.cat(parts)
         module.update_aux_loss_free_bias(snis, gamma)
@@ -611,7 +616,10 @@ class Trainer:
             for param, ids in active_rows(lm).items():
                 touched[param].append(ids)
             for module in lm.modules():
-                if hasattr(module, "update_aux_loss_free_bias"):
+                if (
+                    hasattr(module, "update_aux_loss_free_bias")
+                    and getattr(module, "router", True) is not None
+                ):
                     selected[module].append(module.selected_indices)
             self.dashboard.routing(lm, self.index + 1)
             if self.alignment.has_labels and torch.isfinite(ntp.nll).all():
@@ -667,7 +675,7 @@ class Trainer:
                     relative[name] = step_optimizer(opt, ids, log)
             if self.net.cpl is not None:
                 self.net.cpl.update_ema(u)
-            _balance(snis, u, selected)
+            _balance(snis, u, selected, cfg.bias_freeze_u)
         else:
             self.skips += 1
             self.skipped_steps.append(self.index + 1)

@@ -78,13 +78,32 @@ class Experts(nn.Module):
 
 
 class ReverseTaperedLatentMoE(nn.Module):
-    def __init__(self, config: QuijoteXConfig, num_experts: int) -> None:
+    def __init__(
+        self, config: QuijoteXConfig, num_experts: int, *, layer_idx: int = 0
+    ) -> None:
         super().__init__()
         self.num_experts = num_experts
         self.top_k = config.moe_top_k
         self.use_grouped_mm = config.use_grouped_mm
         self.router_noise = config.router_noise
         self.expert_output_dropout = config.expert_output_dropout
+        self.affinity = config.moe_affinity
+        self.selected_indices: Tensor | None = None
+        self.router = None
+        if config.layer_map[layer_idx] < config.hash_route_layers:
+            # One independent permutation per vocabulary row, isolated from model RNG.
+            device = torch.empty(0).device
+            rng = torch.Generator(device="cpu").manual_seed(
+                101 + config.layer_map[layer_idx]
+            )
+            table = (
+                torch.rand(config.vocab_size, num_experts, device="cpu", generator=rng)
+                .topk(self.top_k, dim=1)
+                .indices
+            )
+            self.register_buffer("tid2eid", table.to(device))
+            self.experts = Experts(num_experts, config.l_lat, config.m_exp)
+            return
         self.router = nn.Linear(config.l_lat, num_experts + 16, bias=False)
         self.register_buffer(
             "bias_bal", torch.zeros(num_experts + 16, dtype=torch.float32)
@@ -93,9 +112,10 @@ class ReverseTaperedLatentMoE(nn.Module):
         self.copy_scale = nn.Parameter(torch.ones(4, config.l_lat))
         self.constant = nn.Parameter(torch.empty(4, config.l_lat))
         nn.init.normal_(self.constant, std=0.02)
-        self.selected_indices: Tensor | None = None
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        if self.router is None:
+            return super()._apply(fn, recurse)
         before = self.bias_bal
         super()._apply(fn, recurse)
         if self.bias_bal.dtype != torch.float32:
@@ -104,6 +124,8 @@ class ReverseTaperedLatentMoE(nn.Module):
 
     @torch.no_grad()
     def update_aux_loss_free_bias(self, snis_weights: Tensor, gamma_bal: float) -> None:
+        if self.router is None:
+            return
         selected = self.selected_indices
         if selected is None:
             raise RuntimeError("Run the router before updating the balancing bias")
@@ -117,21 +139,36 @@ class ReverseTaperedLatentMoE(nn.Module):
         target[: self.num_experts] = 0.85 / self.num_experts
         self.bias_bal.add_((target - load).sign(), alpha=gamma_bal)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def route(
+        self, x: Tensor, input_ids: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        if self.router is None:
+            if input_ids is None:
+                raise ValueError("Token IDs required for hash routing")
+            indices = self.tid2eid[input_ids.flatten()]
+            return indices, torch.full_like(
+                indices, 1 / self.top_k, dtype=torch.float32
+            )
         with torch.autocast(device_type=x.device.type, enabled=False):
             logits = F.linear(x.float(), self.router.weight.float())
             if self.training and self.router_noise:
                 scale = logits.detach().std(dim=-1, keepdim=True)
                 logits = logits + self.router_noise * scale * torch.randn_like(logits)
-            scores = logits.sigmoid()
+            scores = (
+                logits.sigmoid()
+                if self.affinity == "sigmoid"
+                else F.softplus(logits).sqrt()
+            )
             indices = (scores + self.bias_bal).topk(self.top_k, dim=-1).indices
-            self.selected_indices = indices
-            weights = F.normalize(scores.gather(1, indices), p=1, dim=1)
-            if self.training and self.expert_output_dropout:
-                weights = _drop_weights(
-                    weights, self.expert_output_dropout, indices < self.num_experts
-                )
+            return indices, F.normalize(scores.gather(1, indices), p=1, dim=1)
 
+    def forward(self, x: Tensor, input_ids: Tensor | None = None) -> Tensor:
+        indices, weights = self.route(x, input_ids)
+        self.selected_indices = indices
+        if self.training and self.expert_output_dropout:
+            weights = _drop_weights(
+                weights, self.expert_output_dropout, indices < self.num_experts
+            )
         flat = indices.flatten()
         weights = weights.reshape(-1, 1)
         output = x.new_zeros(
@@ -142,7 +179,11 @@ class ReverseTaperedLatentMoE(nn.Module):
             rows = pairs // self.top_k if self.training else pairs
             output.index_add_(0, rows, values.float() * weights[pairs])
 
-        real = (flat < self.num_experts).nonzero().flatten()
+        real = (
+            torch.arange(flat.numel(), device=x.device)
+            if self.router is None
+            else (flat < self.num_experts).nonzero().flatten()
+        )
         if real.numel():
             experts, order = flat[real].int().sort(stable=True)
             real = real[order]
@@ -151,11 +192,12 @@ class ReverseTaperedLatentMoE(nn.Module):
             rows = x.index_select(0, real // self.top_k)
             accumulate(real, self.experts(rows, counts, experts, self.use_grouped_mm))
 
-        copy = flat - self.num_experts - 8
-        copies = ((copy >= 0) & (copy < 4)).nonzero().flatten()
-        accumulate(copies, x[copies // self.top_k] * self.copy_scale[copy[copies]])
-        constants = (copy >= 4).nonzero().flatten()
-        accumulate(constants, self.constant[copy[constants] - 4])
+        if self.router is not None:
+            copy = flat - self.num_experts - 8
+            copies = ((copy >= 0) & (copy < 4)).nonzero().flatten()
+            accumulate(copies, x[copies // self.top_k] * self.copy_scale[copy[copies]])
+            constants = (copy >= 4).nonzero().flatten()
+            accumulate(constants, self.constant[copy[constants] - 4])
         if not self.training:
             output = output.view(len(x), self.top_k, -1).sum(dim=1)
         return output.to(x.dtype)
@@ -254,20 +296,22 @@ class UnifiedUltraMemV2(nn.Module):
 
 
 class TriSparseBlock(nn.Module):
-    def __init__(self, config: QuijoteXConfig, num_experts: int) -> None:
+    def __init__(
+        self, config: QuijoteXConfig, num_experts: int, *, layer_idx: int = 0
+    ) -> None:
         super().__init__()
         self.W_lat_down = nn.Linear(config.hidden_size, config.l_lat, bias=False)
         self.W_lat_up = nn.Linear(config.l_lat, config.hidden_size, bias=False)
-        self.moe = ReverseTaperedLatentMoE(config, num_experts)
+        self.moe = ReverseTaperedLatentMoE(config, num_experts, layer_idx=layer_idx)
         self.memory = UnifiedUltraMemV2(config) if config.use_ultramem else None
 
     @property
     def ultramem(self) -> UnifiedUltraMemV2 | None:
         return self.memory
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, input_ids: Tensor | None = None) -> Tensor:
         latent = self.W_lat_down(x.flatten(0, 1))
-        y = self.moe(latent)
+        y = self.moe(latent, input_ids)
         if self.ultramem is not None:
             y = y + self.ultramem(latent)
         return self.W_lat_up(y).view_as(x)

@@ -142,7 +142,9 @@ def audit_phase(
 
     sparse_layers = sum(bool(n) for n in config.expert_counts)
     measured_k = sum(pairs) / (length * sparse_layers)
-    target_k = config.moe_top_k * 0.85
+    hashed = sum(idx < config.hash_route_layers for idx in config.layer_map)
+    real_pct = 85 + 15 * hashed / sparse_layers
+    target_k = config.moe_top_k * real_pct / 100
     expert_weights = 3 * config.l_lat * config.m_exp
     observed_expert_flops = 6 * expert_weights * sum(pairs)
     max_expert_flops = 6 * expert_weights * config.moe_top_k * sparse_layers
@@ -162,10 +164,10 @@ def audit_phase(
         measured_real_k=measured_k,
         target_real_k=target_k,
         measured_six_nd_per_token=(6 * dense * length + observed_expert_flops) / length,
-        target_six_nd_per_token=(600 * dense + max_expert_flops * 85) / 100,
+        target_six_nd_per_token=(600 * dense + max_expert_flops * real_pct) / 100,
         fcm_flops=total,
         measured_fcm_per_token=total / length,
-        target_fcm_per_token=(fixed * 100 + max_expert_flops * 85 * length)
+        target_fcm_per_token=(fixed * 100 + max_expert_flops * real_pct * length)
         / (100 * length),
         all_real_fcm_per_token=(fixed + max_expert_flops * length) / length,
         pairs_by_layer=pairs,

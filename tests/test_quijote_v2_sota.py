@@ -119,3 +119,64 @@ def test_mhc_gates_growth_and_adamw() -> None:
         for name, p in model.named_parameters()
         if name in added and name.endswith(".growth")
     )
+
+
+def test_hash_routes_affinity_and_freeze() -> None:
+    from train.train_quijote import _balance
+
+    cfg = Config.tiny_smoke(
+        hash_route_layers=1, moe_affinity="sqrt_softplus", moe_top_k=2
+    )
+    model = Model(cfg)
+    moe = model.layers[0].sparse.moe
+    assert moe.router is None
+    ids = torch.tensor([[2, 3, 7, 3], [8, 2, 7, 7]])
+    model(ids)
+    assert torch.equal(moe.selected_indices, moe.tid2eid[ids.flatten()])
+    assert torch.equal(moe.tid2eid, Model(cfg).layers[0].sparse.moe.tid2eid)
+    assert (moe.tid2eid[:, 0] != moe.tid2eid[:, 1]).all()
+    assert moe.tid2eid.max() < moe.num_experts
+    learned = model.layers[2].sparse.moe
+    x = torch.zeros(2, cfg.l_lat)
+    x[:, 0] = 1
+    with torch.no_grad():
+        learned.router.weight[:, 0].zero_()
+        learned.router.weight[1, 0] = 4
+        learned.bias_bal[3] = 10
+    idx, weights = learned.route(x)
+    assert idx.tolist() == [[3, 1], [3, 1]]
+    raw = F.softplus(torch.tensor([0.0, 4.0])).sqrt()
+    torch.testing.assert_close(weights, (raw / raw.sum()).expand_as(weights))
+    selected = {learned: [idx]}
+    before = learned.bias_bal.clone()
+    _balance(torch.ones(2), 0.90, selected, 0.92)
+    assert not torch.equal(before, learned.bias_bal)
+    before = learned.bias_bal.clone()
+    _balance(torch.ones(2), 0.92, selected, 0.92)
+    assert torch.equal(before, learned.bias_bal)
+
+
+def test_engram_gate_and_shortconv() -> None:
+    from quijote_x.chorus_engram import FactorEngramInjector
+
+    cfg = Config.tiny_smoke(engram_v2=True)
+    injector = FactorEngramInjector(cfg)
+    x = torch.randn(2, 9, 32)
+    c = torch.randn_like(x)
+    docs = torch.arange(9).repeat(2, 1) // 5
+    with torch.no_grad():
+        injector.key.weight.copy_(torch.eye(32))
+        injector.value.weight.copy_(torch.eye(32))
+    g = (F.rms_norm(x, (32,), eps=1e-6) * F.rms_norm(c, (32,), eps=1e-6)).sum(
+        -1, True
+    ) / 32**0.5
+    gated = c * (g.sign() * g.abs().clamp_min(1e-6).sqrt()).sigmoid()
+    torch.testing.assert_close(injector(x, c, docs), gated)
+    assert injector.conv.weight.shape == (32, 1, 4)
+    with torch.no_grad():
+        injector.conv.weight.normal_()
+    ref = injector(x, c, docs)
+    assert not torch.equal(ref, gated)
+    c[:, :5].normal_()
+    c[:, 8:].normal_()
+    assert torch.equal(ref[:, 5:8], injector(x, c, docs)[:, 5:8])

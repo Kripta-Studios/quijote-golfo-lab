@@ -70,7 +70,9 @@ class QuijoteXLayer(nn.Module):
         )
         self.ple_proj = nn.Linear(config.ple_dim, d, bias=False) if layer_idx else None
         self.ffn = SplineKAN7SwiGLU(d, config.d_shared if experts else config.d_dense)
-        self.sparse = TriSparseBlock(config, experts) if experts else None
+        self.sparse = (
+            TriSparseBlock(config, experts, layer_idx=layer_idx) if experts else None
+        )
         self.unet_gamma = (
             nn.Parameter(torch.zeros(())) if layer_idx in config.skip_sources else None
         )
@@ -91,7 +93,7 @@ class QuijoteXLayer(nn.Module):
         x, gates = self.ffn_port.prepare(h)
         y = self.ffn(x)
         if self.sparse is not None:
-            y = y + self.sparse(x)
+            y = y + self.sparse(x, input_ids)
         return self.ffn_port.write(h, y, gates), v0
 
     @contextmanager

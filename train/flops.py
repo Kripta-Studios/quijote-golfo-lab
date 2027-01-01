@@ -22,7 +22,7 @@ class Profile:
     @classmethod
     def from_model(cls, model: nn.Module, length: int) -> "Profile":
         cfg = model.config
-        dense = extra = attention = routes = 0
+        dense = extra = attention = routes = hashed = 0
         for layer in model.modules():
             if isinstance(layer, (nn.Linear, MHCLite)):
                 dense += layer.weight.numel()
@@ -33,6 +33,8 @@ class Profile:
                 extra += 4 * (k - 1) + 2 * k**2
             elif isinstance(layer, ReverseTaperedLatentMoE):
                 routes += layer.top_k
+                if layer.router is None:
+                    hashed += layer.top_k
             elif isinstance(layer, HybridAttention):
                 if layer.window is None or length <= layer.window:
                     chunk = layer.global_chunk
@@ -49,7 +51,7 @@ class Profile:
             6 * ((dense + extra) * length + attention),
             6 * pair,
             routes * length,
-            ceil(dense + 0.85 * routes * pair),
+            ceil(dense + (0.85 * (routes - hashed) + hashed) * pair),
         )
 
     def count(self, model: nn.Module, batch: int) -> int:
