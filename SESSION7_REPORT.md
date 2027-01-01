@@ -40,6 +40,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 | M0 | 31344000 | 9839641041567800 | 9526999683104768 | 5125.49 | 9.8860 | 1.7593044 | 1.6782989 | 3 |
 | M1 v3 | 29832000 | 9838717801857100 | 9466820137254912 | 4196.49 | 9.5966 | 1.4476221 | 1.3767668 | 0 |
 | M2 | 29308000 | 9839592821190000 | 9370766304120320 | 2616.71 | 9.0807 | 1.4725902 | 1.4013077 | 0 |
+| M3 | 29488000 | 9839009474962900 | 9350786785738752 | 2492.60 | 9.3114 | 1.5109804 | 1.4485091 | 0 |
 
 Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
 
@@ -55,6 +56,10 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M2 vs Dense | -1097.1212 | [-1108.3492, -1086.3344] | 0.0000 | -1096.7775 |
 | M2 vs M0 | -286.7142 | [-294.9605, -279.7608] | 0.0000 | -280.1937 |
 | M2 vs M1 v3 | 24.9681 | [23.6272, 26.4190] | 1.0000 | 24.1282 |
+| M3 vs Dense | -1058.7311 | [-1070.5030, -1047.3555] | 0.0000 | -1057.9862 |
+| M3 vs M0 | -248.3240 | [-256.8229, -240.8887] | 0.0000 | -241.7664 |
+| M3 vs M1 v3 | 63.3583 | [61.6259, 65.0695] | 1.0000 | 63.8583 |
+| M3 vs M2 | 38.3902 | [36.8619, 39.8611] | 1.0000 | 39.0548 |
 
 ## Validation breakdown
 
@@ -64,6 +69,7 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M0 | 7988284 | 1.613722 | 1.856676 | 1.800968 | 1.911433 | 1.679000 | 1.677166 | 1.631290 |
 | M1 v3 | 7988284 | 1.320037 | 1.523172 | 1.500392 | 1.574471 | 1.402329 | 1.268804 | 1.299316 |
 | M2 | 7988284 | 1.344283 | 1.546619 | 1.521337 | 1.606430 | 1.424557 | 1.302665 | 1.341880 |
+| M3 | 7988284 | 1.398569 | 1.577429 | 1.551320 | 1.629014 | 1.481090 | 1.309740 | 1.378400 |
 
 Gazette has 15 packed rows. Treat this subset as exploratory.
 
@@ -74,7 +80,7 @@ M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed 
 - G1 M0 · GO
 - G2 UltraMem + Chorus · GO
 - G3 HTSS + CPL · KILL
-- G4 DistAlign + FM-RHO · pending
+- G4 DistAlign + FM-RHO · KILL
 - G5 UpLoop · pending
 - G7 AntiMem + soup validation · pending
 
@@ -87,12 +93,20 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
   "gates": {
     "G1": true,
     "G2": true,
-    "G3": false
+    "G3": false,
+    "G4": false
   },
   "evidence": {
     "entropy": 0.9827783223943263,
     "dead": 0,
     "mean_grad_cos": 0.04123866790905595,
+    "wiki_gazette_eu": [
+      0.007075800957169198,
+      0.036519842286660165,
+      0.02258487185011293
+    ],
+    "min_eu_ess": 0.48528968508138814,
+    "skips": 0,
     "m1_step200": {
       "loss": 4.738015174865723,
       "skips": 0,
