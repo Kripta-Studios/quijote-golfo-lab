@@ -309,3 +309,62 @@ def test_epoch_floor_blanking_and_confidence() -> None:
     w = 0.35 + (1 - p) ** 0.25
     torch.testing.assert_close(result.weights, w / w.mean(-1, True))
     assert not result.weights.requires_grad
+
+
+@pytest.mark.parametrize("depth", [12, 18, 20])
+def test_full_width_rung_flops(depth: int) -> None:
+    from quijote_x.flops_audit import audit_phase
+    from train.flops import Profile
+    from train.run_ladder import Rung, recipe
+
+    spec = recipe(Rung("p30m_v2_sota" if depth == 18 else "p30m_v2_sota_uploop"))
+    config = spec.models()[int(depth == 20)]
+    assert config.num_hidden_layers == depth
+    assert config.use_attn_sink and config.engram_v2 and config.segmented_attn
+    assert config.hash_route_layers == 1 and config.clb_mode == "mhc_lite"
+    with torch.device("meta"):
+        profile = Profile.from_model(Model(config), 1000)
+    result = audit_phase(config, length=1000, seed=101)
+    analytical = profile.fixed + profile.pair * result.real_pairs
+    print(f"{depth}L {result.real_pairs=} {analytical=} fcm={result.fcm_flops}")
+    assert analytical == result.fcm_flops
+    assert result.pairs_by_layer[0] == 8000
+
+
+def test_v2_budget_and_cli() -> None:
+    import argparse
+
+    from train.run_ladder import Rung, recipe
+    from train.train_quijote import runtime_config, runtime_options
+
+    for suffix in ("", "_m2", "_uploop"):
+        spec = recipe(Rung("p30m_v2_sota" + suffix))
+        assert not spec.bpe and spec.ppmi
+        assert spec.htss == (suffix == "_m2")
+        assert spec.uploop == (suffix == "_uploop")
+        cfg, _ = spec.training(8, 101)
+        assert cfg.limit == 9_840_000_000_000_000 and cfg.batch_size == 48
+        assert cfg.wd_lr_squared and cfg.max_emb_row_norm == 3 and cfg.fast_ema
+        assert (
+            cfg.engram_wd_zero and cfg.chorus_lr_mult == 3 and cfg.bias_freeze_u == 0.92
+        )
+        parser = argparse.ArgumentParser()
+        runtime_options(parser)
+        custom = runtime_config(
+            cfg,
+            parser.parse_args(
+                [
+                    "--no-fast-ema",
+                    "--ep2-mem-dropout",
+                    "0.18",
+                    "--conf-reweight",
+                    "--lexical-blanking",
+                ]
+            ),
+        )
+        assert (
+            not custom.fast_ema
+            and custom.ep2_mem_dropout == 0.18
+            and custom.conf_reweight
+            and custom.lexical_blanking == 0.1
+        )

@@ -97,7 +97,7 @@ def audit(model: nn.Module, tokens: torch.Tensor, profile: Profile) -> dict[str,
             model(tokens[:1])
         actual = counter.get_total_flops() * 3
         expected = profile.count(model, 1)
-        if abs(actual - expected) > actual * 0.01:
+        if actual != expected:
             raise RuntimeError(f"FLOP audit failed {actual=} {expected=}")
         return {"fcm": actual, "analytical": expected}
     finally:

@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 
 class Rung(StrEnum):
+    P30M_V2_SOTA = "p30m_v2_sota"
+    P30M_V2_SOTA_M2 = "p30m_v2_sota_m2"
+    P30M_V2_SOTA_UPLOOP = "p30m_v2_sota_uploop"
     P30M_M0 = "p30m_m0"
     P30M_M1 = "p30m_m1"
     P30M_M2 = "p30m_m2"
@@ -64,6 +67,10 @@ class Recipe:
         return self.rung.startswith(("p30m_", "p50m_"))
 
     @property
+    def v2(self) -> bool:
+        return self.rung.startswith("p30m_v2_sota")
+
+    @property
     def track(self) -> str:
         return "golfo" if self.rung == Rung.GOLFO else "mini"
 
@@ -71,9 +78,25 @@ class Recipe:
         from quijote_x import QuijoteXConfig as Q
 
         if self.local:
+            features = (
+                {
+                    "use_attn_sink": True,
+                    "partial_rotary_factor": 0.5,
+                    "rope_theta_swa": 4000.0,
+                    "clb_mode": "mhc_lite",
+                    "moe_affinity": "sqrt_softplus",
+                    "hash_route_layers": 1,
+                    "engram_v2": True,
+                    "segmented_attn": True,
+                }
+                if self.v2
+                else {}
+            )
             if self.uploop:
-                return Q.proxy_phase_a_12l(), Q.proxy_final_20l()
-            return Q.proxy_p100k(use_chorus=self.ppmi, use_ultramem=self.ppmi), None
+                return Q.proxy_phase_a_12l(**features), Q.proxy_final_20l(**features)
+            return Q.proxy_p100k(
+                use_chorus=self.ppmi, use_ultramem=self.ppmi, **features
+            ), None
         if self.rung == Rung.GOLFO:
             return Q.golfo_phase_a(), Q.golfo_final()
         if self.uploop:
@@ -128,6 +151,13 @@ class Recipe:
                 htss=self.htss,
                 cpl=self.cpl,
                 anti_mem=final_run,
+                bias_freeze_u=0.92 if self.v2 else 0.95,
+                engram_wd_zero=self.v2,
+                chorus_lr_mult=3.0 if self.v2 else 1.0,
+                max_emb_row_norm=3.0 if self.v2 else None,
+                wd_lr_squared=self.v2,
+                fast_ema=self.v2,
+                log_num_zeros=self.v2,
                 ep2_dropout=final_run,
                 rung=self.rung.value,
             ), count
@@ -182,6 +212,20 @@ class Recipe:
 
 def recipe(rung: Rung, *, parent: str | None = None, growth: bool = False) -> Recipe:
     """Proxy interventions never load tables or statistics fitted on the validation rows."""
+    if rung.startswith("p30m_v2_sota"):
+        return Recipe(
+            rung,
+            100000,
+            None,
+            bpe=False,
+            htss=rung == Rung.P30M_V2_SOTA_M2,
+            cpl=False,
+            ep2_dropout=False,
+            ppmi=True,
+            fm=False,
+            distalign=False,
+            uploop=rung == Rung.P30M_V2_SOTA_UPLOOP,
+        )
     if rung.startswith(("p30m_", "p50m_")):
         repeat = rung == Rung.P50M_WIN_EP2
         up = rung == Rung.P30M_M4 or (repeat and growth)
@@ -427,7 +471,7 @@ def main(argv: list[str] | None = None) -> None:
 
     runtime_options(parser)
     parser.add_argument("--parent", choices=("m0", "m1", "m2", "m3"))
-    parser.add_argument("--no-cpl", action="store_true")
+    parser.add_argument("--cpl", action=argparse.BooleanOptionalAction)
     parser.add_argument("--growth", action="store_true")
     parser.add_argument("--winning-parent", choices=("m0", "m1", "m2", "m3"))
     args = parser.parse_args(argv)
@@ -436,8 +480,10 @@ def main(argv: list[str] | None = None) -> None:
     from quijote_x.gpu_lock import find_lab_root
 
     spec = recipe(args.rung, parent=args.parent, growth=args.growth)
-    if args.no_cpl:
-        spec = replace(spec, cpl=False)
+    if args.cpl is not None:
+        if args.cpl and not spec.cpl and spec.rung != Rung.P30M_V2_SOTA_M2:
+            parser.error("Optional CPL requires the v2 M2 rung")
+        spec = replace(spec, cpl=args.cpl)
     if args.winning_parent:
         if (
             spec.rung not in (Rung.M0, Rung.M1, Rung.M2, Rung.M3, Rung.M4)
