@@ -25,7 +25,7 @@ def dense_group(name: str) -> str:
     parent = name.split(".")[-2] if "." in name else ""
     if leaf == "a":
         return "G3c_port_a"
-    if leaf in ("bias", "beta") or (
+    if leaf in ("bias", "beta", "attn_sink") or (
         leaf == "weight" and ("norm" in parent or "bn" in parent)
     ):
         return "G3b_nodecay"
@@ -224,6 +224,8 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
                 ~attention_mask.bool(), self.config.eos_token_id
             )
         docs = (input_ids == self.config.eos_token_id).cumsum(1)
+        if self.config.segmented_attn:
+            docs = F.pad(docs[:, :-1], (1, 0))
         emb = self.emb(input_ids)
         h = emb.unsqueeze(2).expand(-1, -1, 2, -1)
         chorus = self.chorus(input_ids) if self.chorus is not None else None

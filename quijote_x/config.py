@@ -40,6 +40,10 @@ class QuijoteXConfig(PretrainedConfig):
         bilinear_rank: int = 32,
         ple_dim: int = 32,
         rope_theta: float = 10000.0,
+        rope_theta_swa: float | None = None,
+        partial_rotary_factor: float = 1.0,
+        use_attn_sink: bool = False,
+        segmented_attn: bool = False,
         rms_norm_eps: float = DEFAULT_RMS_NORM_EPS,
         use_grouped_mm: bool = True,
         use_ultramem: bool = True,
@@ -85,6 +89,14 @@ class QuijoteXConfig(PretrainedConfig):
         self.morph_slots = morph_slots
         self.bilinear_rank = bilinear_rank
         self.ple_dim = ple_dim
+        if not 0 <= partial_rotary_factor <= 1 or (
+            rope_theta_swa is not None and not rope_theta_swa > 0
+        ):
+            raise ValueError("Invalid rotary fraction or sliding-window base")
+        self.rope_theta_swa = rope_theta_swa
+        self.partial_rotary_factor = partial_rotary_factor
+        self.use_attn_sink = use_attn_sink
+        self.segmented_attn = segmented_attn
         self.rope_theta = rope_theta
         self.rms_norm_eps = rms_norm_eps
         self.use_grouped_mm = use_grouped_mm

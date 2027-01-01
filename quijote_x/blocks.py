@@ -67,7 +67,20 @@ class HybridAttention(nn.Module):
         self.n_heads = config.num_attention_heads
         self.n_kv = config.num_key_value_heads
         self.head_dim = d // self.n_heads
+        self.rot_dim = (
+            int(self.head_dim * getattr(config, "partial_rotary_factor", 1.0)) // 2 * 2
+        )
+        self.attn_sink = (
+            nn.Parameter(torch.zeros(self.n_heads))
+            if getattr(config, "use_attn_sink", False)
+            else None
+        )
         self.theta = config.rope_theta
+        if (
+            layer_idx not in config.global_layers
+            and getattr(config, "rope_theta_swa", None) is not None
+        ):
+            self.theta = config.rope_theta_swa
         self.window = (
             None if layer_idx in config.global_layers else config.sliding_window
         )
@@ -81,23 +94,43 @@ class HybridAttention(nn.Module):
         self.lambda_v = nn.Parameter(torch.tensor(0.5)) if layer_idx else None
 
     def _rope(self, q: Tensor, k: Tensor, doc_ids: Tensor) -> tuple[Tensor, Tensor]:
+        if not self.rot_dim:
+            return q, k
         t = torch.arange(q.size(2), device=q.device)
         start = F.pad(doc_ids[:, 1:] != doc_ids[:, :-1], (1, 0), value=True)
         pos = t - (start * t).cummax(dim=1).values
         omega = self.theta ** (
-            -torch.arange(0, self.head_dim, 2, device=q.device, dtype=torch.float32)
-            / self.head_dim
+            -torch.arange(0, self.rot_dim, 2, device=q.device, dtype=torch.float32)
+            / self.rot_dim
         )
         angles = pos[:, None, :, None].float() * omega
         cos, sin = angles.cos(), angles.sin()
 
         def rotate(x: Tensor) -> Tensor:
-            left, right = x.float().chunk(2, dim=-1)
+            left, right = x[..., : self.rot_dim].float().chunk(2, dim=-1)
             return torch.cat(
-                (left * cos - right * sin, right * cos + left * sin), -1
+                (
+                    left * cos - right * sin,
+                    right * cos + left * sin,
+                    x[..., self.rot_dim :],
+                ),
+                -1,
             ).to(x.dtype)
 
         return rotate(q), rotate(k)
+
+    def _attention(self, q: Tensor, k: Tensor, v: Tensor, attn_mask: Tensor) -> Tensor:
+        """Queries are interleaved by GQA group within each time step."""
+        if self.attn_sink is None:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        group = self.n_heads // self.n_kv
+        scores = (q @ k.mT).float().mul_(self.head_dim**-0.5)
+        scores.masked_fill_(~attn_mask, -torch.inf)
+        sink = self.attn_sink.float().view(1, self.n_kv, 1, group, 1)
+        scores = scores.unflatten(2, (-1, group))
+        probs = torch.cat((scores, sink.expand_as(scores[..., :1])), -1).softmax(-1)
+        # Discard the zero-value column before the second GEMM.
+        return probs[..., :-1].flatten(2, 3).to(v.dtype) @ v
 
     def attend(
         self,
@@ -121,7 +154,7 @@ class HybridAttention(nn.Module):
                 if attention_mask is not None:
                     mask &= attention_mask[:, None, :stop].bool()
                 chunks.append(
-                    F.scaled_dot_product_attention(
+                    self._attention(
                         query[:, :, start:stop].flatten(2, 3),
                         k[:, :, :stop],
                         v[:, :, :stop],
@@ -164,9 +197,7 @@ class HybridAttention(nn.Module):
             valid = F.pad(attention_mask.bool(), (self.window, pad))
             mask &= valid.unfold(1, span, size).unsqueeze(2)
         mask = mask.flatten(0, 1)[:, None].repeat_interleave(group, dim=2)
-        out = F.scaled_dot_product_attention(
-            query, windows(k), windows(v), attn_mask=mask
-        )
+        out = self._attention(query, windows(k), windows(v), attn_mask=mask)
         return (
             out.reshape(b, count, kv, size * group, d)
             .transpose(1, 2)
