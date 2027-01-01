@@ -8,8 +8,12 @@
 
 1. **Lista blanca de descarga de `verificar.py:88-90`:**
    ```python
-   allow_patterns=[f"{c}/{p}" for c in cortes for p in
-                   ("config.json", "*.safetensors*") + (("*.py",) if args.codigo_revisado else ())]
+   allow_patterns = [
+       f"{c}/{p}"
+       for c in cortes
+       for p in ("config.json", "*.safetensors*")
+       + (("*.py",) if args.codigo_revisado else ())
+   ]
    ```
    - **Regla obligatoria:** Jamás guardar FM-Index, Product DFA o `MorphSuffixTrie` en `.bin`, `.npz`, `.npy` o `.pt`. Registrar **todos** los arrays enteros como buffers `persistent=True` del `nn.Module` (exportados en shard `*.safetensors` + `model.safetensors.index.json`), y rellenar `envio.json["parametros"]["totales"]` ejecutando directamente `verificar.contar_parametros(ck_100_dir)` (tolerancia `0,1%`, error objetivo `0`).
    - `auto_map` debe usar módulos locales (`"modeling_quijote_x.QuijoteXForCausalLM"`), nunca rutas con `"--"`.

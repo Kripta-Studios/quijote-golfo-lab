@@ -9,6 +9,8 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from train.reference import PrefixReference
+
 EOS = 1
 
 
@@ -124,6 +126,9 @@ class CanonicalNTPLoss(nn.Module):
         reference: Tensor | None = None,
         allowed: Tensor | None = None,
         anti: AntiMemV2AndJha2026Controller | None = None,
+        *,
+        fm: PrefixReference | None = None,
+        start: int = 0,
     ) -> NTPResult:
         if allowed is not None:
             initial = self.start_allowed if self.start_allowed is not None else True
@@ -142,7 +147,14 @@ class CanonicalNTPLoss(nn.Module):
             std, mean = torch.std_mean(excess, correction=0)
             z = (excess - mean) / std.clamp_min(1e-8)
             weights = weights * (1 + 0.35 * (1 - _ramp(u, 0.85, 0.95)) * z.tanh())
-        total = (nll * weights).mean() + (1e-4 - 8e-5 * _ramp(u, 0.95, 1)) * z_loss
+        objective = nll
+        if fm is not None:
+            mix = fm.mix(start, x, y, logits)
+            drop = torch.rand(nll.shape, device=nll.device) < 0.30
+            objective = torch.where(drop, nll, 0.5 * (nll + mix))
+        total = (objective * weights).mean() + (
+            1e-4 - 8e-5 * _ramp(u, 0.95, 1)
+        ) * z_loss
         if anti is not None and anti.active:
             total = total + anti.confidence_damping((-nll).exp())
         return NTPResult(total, logits, nll, z_loss, weights)

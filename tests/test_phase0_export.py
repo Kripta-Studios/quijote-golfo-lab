@@ -45,9 +45,9 @@ def test_verifier_files_only(tmp_path, monkeypatch):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @torch.inference_mode()
 def test_composite_meta_roundtrip(tmp_path, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
     with gpu_lock() if device == "cuda" else nullcontext():
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
         ids = torch.tensor([[66, 67, 68, 69, 1]] * 5)
         classes = (WaveletFMIndex, CanonicalFMIndex, MorphSuffixTrie)
         original = torch.nn.ModuleList(

@@ -1,14 +1,17 @@
-"""Segment scoring from the Minigolfo training shard only."""
+"""Segment scoring over one or four ordered training shards."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+
+from train.rows import ROWS_PER_SHARD, WIDTH, ordered_shards
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -36,8 +39,6 @@ class _Segments(NamedTuple):
 
 
 LANGS = ("es", "ca", "gl", "eu")
-SHARD = "train-00000-of-00004.parquet"
-WIDTH = 1001
 SEED = 101
 GAZETTE = (
     r"\b(?:artículo|article|artigo|artikulua|disposición|disposicións|"
@@ -169,31 +170,39 @@ def _predict(batch: RecordBatch, pieces: list[str], heads: _Heads) -> _Segments:
     # strong segment evidence. Short fragments need more context to switch.
     lang = (scores + expected * 2 * (np.diff(edges)[:, None] + 30)).argmax(1)
     return _Segments(
-        np.diff(offsets), ends, lang, p_wiki, p_gaz, expected.argmax(1), raw
+        np.diff(offsets).astype(np.uint16),
+        ends.astype(np.uint16),
+        lang.astype(np.uint8),
+        p_wiki,
+        p_gaz.astype(np.float16),
+        expected.argmax(1).astype(np.uint8),
+        raw.astype(np.uint8),
     )
 
 
-def build(shard: Path, tokenizer: Path) -> _Segments:
-    if shard.resolve().name != SHARD or any(
-        "bpb_heldout" in path.resolve().as_posix().casefold()
-        for path in (shard, tokenizer)
-    ):
-        raise ValueError(f"expected train shard {SHARD}")
+def build(shard: Path | Sequence[Path], tokenizer: Path) -> _Segments:
+    paths = ordered_shards(shard)
+    if "bpb_heldout" in tokenizer.resolve().as_posix().casefold():
+        raise ValueError("Expected a training tokenizer")
     from pyarrow.parquet import ParquetFile
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(tokenizer))
     pieces = [tok.decode([i]).lower() for i in range(tok.get_vocab_size())]
-    pf = ParquetFile(shard)
-    if pf.metadata.num_rows != 500_000:
-        raise ValueError("expected 500,000 Minigolfo rows")
-    heads = _fit(next(pf.iter_batches(12_000)), pieces)
-    print(f"Elkan-Noto c={heads.propensity:.6f}", flush=True)
     predictions = []
-    for i, batch in enumerate(pf.iter_batches(5000)):
-        predictions.append(_predict(batch, pieces, heads))
-        if i % 10 == 9:
-            print(f"{i + 1}% scored", flush=True)
+    for index, path in enumerate(paths):
+        with ParquetFile(path) as pf:
+            if pf.metadata.num_rows != ROWS_PER_SHARD:
+                raise ValueError(f"Expected {ROWS_PER_SHARD:,} rows per train shard")
+            if index == 0:
+                heads = _fit(next(pf.iter_batches(12_000, use_threads=False)), pieces)
+                print(f"Elkan-Noto c={heads.propensity:.6f}", flush=True)
+            for i, batch in enumerate(pf.iter_batches(5000, use_threads=False)):
+                predictions.append(_predict(batch, pieces, heads))
+                if i % 10 == 9:
+                    print(
+                        f"Shard {index + 1}/{len(paths)}: {i + 1}% scored", flush=True
+                    )
     return _Segments(*(np.concatenate(a) for a in zip(*predictions, strict=True)))
 
 
@@ -260,9 +269,51 @@ class Alignment:
     row_weights: NDArray[np.float16]
     # Per track and phase: clipped mean, ESS/N before variance control, shrink.
     stats: NDArray[np.float64]
+    has_labels: bool = True
 
     def __len__(self) -> int:
         return len(self.offsets) - 1
+
+    def prefix(self, nrows: int) -> Alignment:
+        """Restrict the packed segment arrays and recompute SNIS on the prefix."""
+        if not 1 <= nrows <= len(self):
+            raise ValueError("Alignment prefix outside available rows")
+        if not self.has_labels:
+            return Alignment.neutral(nrows)
+        n = self.offsets[nrows]
+        return Alignment.from_segments(
+            self.offsets[: nrows + 1],
+            self.ends[:n],
+            self.lang[:n],
+            self.p_wiki[:n],
+            self.p_gaz[:n],
+        )
+
+    def unweighted(self) -> Alignment:
+        """Keep language and domain labels for telemetry while disabling SNIS."""
+        return replace(
+            self,
+            weights=np.ones_like(self.weights),
+            row_weights=np.ones_like(self.row_weights),
+            stats=np.ones_like(self.stats),
+        )
+
+    @classmethod
+    def neutral(cls, nrows: int) -> Alignment:
+        """No classifier or SNIS. Domain tags are placeholders."""
+        if nrows < 1:
+            raise ValueError("Expected at least one training row")
+        return cls(
+            np.arange(nrows + 1, dtype=np.int32),
+            np.full(nrows, WIDTH, dtype=np.uint16),
+            np.zeros(nrows, dtype=np.uint8),
+            np.zeros(nrows, dtype=np.float16),
+            np.zeros(nrows, dtype=np.float16),
+            np.ones((2, 3, nrows), dtype=np.float16),
+            np.ones((2, 3, nrows), dtype=np.float16),
+            np.ones((2, 3, 3), dtype=np.float64),
+            has_labels=False,
+        )
 
     @classmethod
     def from_segments(
@@ -296,7 +347,9 @@ class Alignment:
     @classmethod
     def load(cls, path: Path) -> Alignment:
         with np.load(path, allow_pickle=False) as arrays:
-            meta = cls(**arrays)
+            fields = dict(arrays)
+            fields["has_labels"] = bool(fields.get("has_labels", True))
+            meta = cls(**fields)
         segments = len(meta.ends)
         if (
             len(meta) < 1
@@ -359,7 +412,7 @@ class Alignment:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--shard", type=Path, required=True)
+    parser.add_argument("--shard", type=Path, nargs="+", required=True)
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -383,9 +436,10 @@ def main() -> None:
         "gaz",
         np.average(alignment.p_gaz, weights=lengths),
     )
-    for i, phase in enumerate(alignment.weights[0]):
+    track = int(len(args.shard) == 4)
+    for i, phase in enumerate(alignment.weights[track]):
         w = phase.astype(float)
-        mean, before, scale = alignment.stats[0, i]
+        mean, before, scale = alignment.stats[track, i]
         norm = np.average(w, weights=lengths)
         ess = norm**2 / np.average(w**2, weights=lengths)
         print(

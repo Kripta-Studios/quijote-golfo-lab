@@ -409,7 +409,11 @@ def _role(name: str, p: Tensor, sparse: bool) -> str:
 
 
 def build_optimizers(
-    model: nn.Module, total_steps: int, golfo: bool = False
+    model: nn.Module,
+    total_steps: int,
+    golfo: bool = False,
+    *,
+    inserted: set[Tensor] | None = None,
 ) -> dict[str, Optimizer]:
     """Partition by identity, including tied embeddings and train-only projectors."""
     # Each tuple is (optimizer, Mini LR, Golfo LR, first WD, repeated WD).
@@ -446,16 +450,23 @@ def build_optimizers(
                 for p in parameters:
                     assert p not in declared, "Duplicate optimizer assignment"
                     declared[p] = tags[tag]
-    roles: dict[str, list[tuple[str, Tensor]]] = defaultdict(list)
+    roles: dict[tuple[str, bool], list[tuple[str, Tensor]]] = defaultdict(list)
     trainable = {p for p in model.parameters() if p.requires_grad}
     for name, p in model.named_parameters():
         if p.requires_grad:
             role = declared[p] if p in declared else _role(name, p, p in sparse)
             if role == "values" and name.endswith(("keys_1", "keys_2")):
                 role = "keys"
-            roles[role].append((name, p))
-    dense = {p for key in ("embedding", "dense") for _, p in roles.get(key, [])}
-    matrices = {p for _, p in roles.get("soap", [])}
+            roles[role, inserted is not None and p in inserted].append((name, p))
+    dense = {
+        p
+        for (role, _), items in roles.items()
+        if role in ("embedding", "dense")
+        for _, p in items
+    }
+    matrices = {
+        p for (role, _), items in roles.items() if role == "soap" for _, p in items
+    }
     for name, p in model.named_parameters(remove_duplicate=False):
         if p in matrices:
             assert p.ndim == 2 and not re.search(
@@ -466,7 +477,7 @@ def build_optimizers(
                 f"Forbidden AdEMAMix alias {name}"
             )
     groups: dict[str, list[Group]] = defaultdict(list)
-    for role, items in roles.items():
+    for (role, is_new), items in roles.items():
         key, mini_lr, golfo_lr, wd, wd2 = recipe[role]
         lr = golfo_lr if golfo else mini_lr
         names, params = zip(*items, strict=True)
@@ -474,6 +485,7 @@ def build_optimizers(
             "params": list(params),
             "param_names": list(names),
             "base_lr": lr,
+            "inserted": is_new,
             "lr": lr,
             "weight_decay": wd,
             "wd1": wd,
@@ -540,7 +552,13 @@ class WSDSCooldownSoupAndEMA:
         return max(0.01, 1 - 0.99 * math.sqrt(max(0.0, (u - 0.8) / 0.2)))
 
     def prepare(
-        self, model: nn.Module, opts: dict[str, Optimizer], u: float, epoch: int
+        self,
+        model: nn.Module,
+        opts: dict[str, Optimizer],
+        u: float,
+        epoch: int,
+        *,
+        growth_scale: float = 1.0,
     ) -> None:
         scale = self.lr_scale(u)
         for opt in opts.values():
@@ -548,6 +566,8 @@ class WSDSCooldownSoupAndEMA:
                 group["u"] = u
                 group["weight_decay"] = group["wd1" if epoch == 1 else "wd2"]
                 group["lr"] = group["base_lr"] * scale
+                if group.get("inserted"):
+                    group["lr"] *= growth_scale
                 if group.get("chorus"):
                     group["lr"] *= min(1.0, max(0.0, (u - 0.015) / 0.015))
         if u >= 0.98:

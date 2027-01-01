@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import shutil
-import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -16,12 +14,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
 import torch
 from torch import Tensor, nn
 from torch.utils.flop_counter import FlopCounterMode
 
+from quijote_x.config import QuijoteXConfig
+from quijote_x.gpu_lock import find_lab_root, gpu_lock
+from quijote_x.uploop import uploop_expand
 from train.dist_align import Alignment
 from train.hybrid_optim import WSDSCooldownSoupAndEMA, active_rows, build_optimizers
 from train.losses import (
@@ -30,7 +29,16 @@ from train.losses import (
     CPLInfoNCEWeakSIGRegLoss,
     HTSSSoftMTPLoss,
 )
-from train.reference import PrefixReference
+from train.planning import (
+    Config,
+    Costs,
+    Step,
+    config_from_audit,
+    plan_steps,
+    training_plan,
+)
+from train.reference import PrefixReference, load_dfa
+from train.rows import ParquetRows
 from train.telemetry import (
     Dashboard,
     grad_norm,
@@ -40,72 +48,21 @@ from train.telemetry import (
     write_metrics,
 )
 
-
-@contextmanager
-def gpu_lock(path: Path) -> Iterator[None]:
-    while True:
-        try:
-            file = path.open("x")
-            break
-        except FileExistsError:
-            time.sleep(2)
-    try:
-        with file:
-            file.write(str(os.getpid()))
-        yield
-    finally:
-        path.unlink()
-
-
-class ParquetRows:
-    """One cached row group. Absolute offsets are also the resume cursor."""
-
-    def __init__(self, path: Path):
-        if (
-            path.resolve().name != "train-00000-of-00004.parquet"
-            or "bpb_heldout" in path.resolve().parts
-        ):
-            raise ValueError("Expected the first train shard")
-        self.file = pq.ParquetFile(path)
-        self.ends = np.cumsum(
-            [
-                self.file.metadata.row_group(i).num_rows
-                for i in range(self.file.num_row_groups)
-            ]
-        )
-        self.group = -1
-
-    def __len__(self) -> int:
-        return int(self.ends[-1])
-
-    def read(self, start: int, size: int, length: int) -> np.ndarray:
-        pieces = []
-        while size:
-            row = start % len(self)
-            index = int(self.ends.searchsorted(row, side="right"))
-            if self.group != index:
-                data = (
-                    self.file.read_row_group(index, columns=["tokens"])
-                    .column(0)
-                    .combine_chunks()
-                )
-                if not np.all(pc.list_value_length(data).to_numpy() == 1001):
-                    raise ValueError("Expected exactly 1001 token IDs per row")
-                self.tokens = data.flatten().to_numpy().reshape(-1, 1001)
-                self.group = index
-            n = min(size, int(self.ends[index]) - row)
-            i = row + len(self.tokens) - int(self.ends[index])
-            pieces.append(self.tokens[i : i + n, : length + 1])
-            size -= n
-            start += n
-        return np.concatenate(pieces).astype(np.int64)
-
-    def unigrams(self, vocab: int) -> Tensor:
-        counts = np.zeros(vocab, np.int64)
-        for batch in self.file.iter_batches(2048, columns=["tokens"]):
-            ids = batch.column(0).flatten().to_numpy()
-            counts += np.bincount(ids, minlength=vocab)
-        return torch.from_numpy(counts).float()
+__all__ = [
+    "Config",
+    "Costs",
+    "ParquetRows",
+    "SpikeGuard",
+    "Step",
+    "Trainer",
+    "byte_lengths",
+    "config_from_audit",
+    "export",
+    "gpu_lock",
+    "initialize_model",
+    "plan_steps",
+    "training_plan",
+]
 
 
 def byte_lengths(tokenizer: Path) -> Tensor:
@@ -120,110 +77,6 @@ def byte_lengths(tokenizer: Path) -> Tensor:
         if i > 1:
             sizes[i] = len(token)
     return sizes
-
-
-@dataclass(frozen=True)
-class Costs:
-    """Conservative training FLOPs per row, profiled for one model and context."""
-
-    base: int
-    mtp: int
-    cpl: int
-    teacher: int
-
-
-@dataclass(frozen=True)
-class Step:
-    start: int
-    size: int
-    u: float
-    end: int
-    kd: int  # number of rows with a teacher forward
-    cut: int | None
-
-
-def _teachers(
-    row: int, batch: int, scores: np.ndarray, remaining: int, reserve: int, costs: Costs
-) -> tuple[int, dict[int, int]]:
-    # Reserve no more than 0.50% of total FLOPs. A teacher forward may
-    # cover a prefix of one batch to keep the student on whole rows.
-    quantum = costs.base // math.gcd(costs.base, costs.teacher)
-    quota = reserve // costs.teacher // quantum * quantum
-    while quota:
-        count = (remaining - quota * costs.teacher) // costs.base
-        if count < 1:
-            raise ValueError("No rows in distillation interval")
-        weights = scores[(row + np.arange(count)) % len(scores)].astype(float)
-        starts = np.arange(0, count, batch)
-        sizes = np.diff(np.r_[starts, count])
-        means = np.add.reduceat(weights, starts) / sizes
-        chosen = np.argsort(-means, kind="stable")[: round(len(starts) / 10)]
-        capacity = int(sizes[chosen].sum())
-        if quota > capacity:
-            quota = capacity // quantum * quantum
-            continue
-        teachers = {}
-        for i, j in enumerate(chosen):
-            n = min(int(sizes[j]), quota - (len(chosen) - i - 1))
-            if n <= 0:
-                raise ValueError("Teacher charge incompatible with 10% of steps")
-            teachers[row + int(starts[j])] = n
-            quota -= n
-        return count, teachers
-    return remaining // costs.base, {}
-
-
-def plan_steps(limit: int, costs: Costs, scores: np.ndarray, golfo: bool) -> list[Step]:
-    """Plan whole rows and charge the teacher only to selected batches."""
-    schedule = WSDSCooldownSoupAndEMA(golfo)
-    if (
-        min(costs.base, costs.teacher) <= 0
-        or min(costs.mtp, costs.cpl) < 0
-        or not len(scores)
-    ):
-        raise ValueError("Invalid FLOP profile or missing SNIS scores")
-    # Each 5% interval through 70% contains an integer number of joint rows.
-    # From 70 to 75 only CPL remains. The final quarter includes the teacher.
-    unit = math.lcm(
-        20 * (costs.base + costs.mtp + costs.cpl),
-        20 * (costs.base + costs.cpl),
-        4 * costs.base,
-    )
-    limit = limit // unit * unit
-    if not limit:
-        raise ValueError("Row costs cannot hit all checkpoint fractions within budget")
-    steps = []
-    row = used = 0
-    teachers: dict[int, int] = {}
-    previous = 0
-    for pct in (10, 25, 50, 70, 75, 80, 82, 97, 100):
-        target = limit * pct // 100
-        cost = (
-            costs.base
-            + (costs.mtp if pct <= 70 else 0)
-            + (costs.cpl if pct <= 75 else 0)
-        )
-        batch = schedule.batch_size((previous + 0.01) / 100)
-        count = (target - used) // cost
-        if pct == 97:
-            count, teachers = _teachers(
-                row, batch, scores, target - used, limit // 200, costs
-            )
-        if count <= 0:
-            raise ValueError("Budget too small for the requested schedule")
-        while count:
-            n = min(batch, count)
-            kd = teachers.get(row, 0)
-            charge = n * cost + kd * costs.teacher
-            u = max(previous / 100, (used + cost / 2) / limit)
-            used += charge
-            count -= n
-            cut = pct if not count and pct in (10, 25, 50, 75, 100) else None
-            steps.append(Step(row, n, u, used, kd, cut))
-            row += n
-        previous = pct
-    assert all(step.end * 100 == limit * step.cut for step in steps if step.cut)
-    return steps
 
 
 @dataclass
@@ -245,30 +98,18 @@ class SpikeGuard:
         return True
 
 
-@dataclass(frozen=True)
-class Config:
-    budget: int
-    costs: Costs
-    active_params: int
-    length: int = 1000
-    microbatch: int = 8
-    golfo: bool = False
-    log_every: int = 100
-    seed: int = 101
-
-    @property
-    def limit(self) -> int:
-        return self.budget * 9965 // 10000
-
-
 class Objectives(nn.Module):
-    def __init__(self, model: nn.Module, unigram: Tensor, golfo: bool):
+    def __init__(self, model: nn.Module, unigram: Tensor, cfg: Config):
         super().__init__()
         self.model = model
         dim = model.get_input_embeddings().embedding_dim
         self.ntp = CanonicalNTPLoss()
-        self.mtp = HTSSSoftMTPLoss(dim, unigram, 160 if golfo else 128)
-        self.cpl = CPLInfoNCEWeakSIGRegLoss(dim)
+        self.mtp = (
+            HTSSSoftMTPLoss(dim, unigram, 160 if cfg.golfo else 128)
+            if cfg.htss
+            else None
+        )
+        self.cpl = CPLInfoNCEWeakSIGRegLoss(dim) if cfg.cpl else None
 
 
 def _export_state(model: nn.Module) -> dict[str, Tensor]:
@@ -393,6 +234,9 @@ class Trainer:
         tokenizer: Path | None = None,
         canonical: Callable[[Tensor], Tensor] | None = None,
         reference: Callable[[int, Tensor, Tensor], Tensor] | None = None,
+        fm: PrefixReference | None = None,
+        config_final: QuijoteXConfig | None = None,
+        validate: Callable[[nn.Module], dict] | None = None,
     ):
         if (
             len(stream) != len(alignment)
@@ -411,13 +255,24 @@ class Trainer:
         self.sizes = sizes.to(self.device)
         self.canonical = canonical
         self.reference = reference
-        self.steps = plan_steps(
-            config.limit,
-            config.costs,
-            alignment.row_weights[int(config.golfo), 2],
-            config.golfo,
-        )
-        self.net = Objectives(model, unigram, config.golfo).to(self.device).train()
+        self.fm = fm
+        self.validate = validate
+        self.steps = training_plan(config, alignment.row_weights[int(config.golfo), 2])
+        self.rows = self.steps[-1].start + self.steps[-1].size
+        self.grow_at = self.rows // 4 if config.uploop_enabled else 0
+        self.growth_diff: float | None = None
+        self.config_final = config_final
+        if config.uploop_enabled:
+            if self.config_final is None:
+                preset = (
+                    QuijoteXConfig.golfo_final
+                    if config.golfo
+                    else QuijoteXConfig.mini_final
+                )
+                self.config_final = preset(use_grouped_mm=model.config.use_grouped_mm)
+            if len(model.layers) + 8 != self.config_final.num_hidden_layers:
+                raise ValueError("UpLoop requires a Phase A model")
+        self.net = Objectives(model, unigram, config).to(self.device).train()
         if canonical:
             self.net.ntp.start_allowed = canonical(
                 torch.ones(1, 1, dtype=torch.long, device=self.device)
@@ -426,16 +281,62 @@ class Trainer:
         self.schedule = WSDSCooldownSoupAndEMA(config.golfo)
         self.dashboard = Dashboard()
         self.guard = SpikeGuard()
-        self.index = self.measured = self.kd_flops = self.skips = 0
+        self.index = self.measured = self.phase_a_measured = self.kd_flops = (
+            self.skips
+        ) = 0
         self.skipped_steps: list[int] = []
         self.history: list[float | None] = []
         self.nonfinite = 0
+
+    @torch.no_grad()
+    def _grow(self, *, verify: bool) -> None:
+        lm = self.net.model
+        old_modules = dict(lm.named_modules())
+        self.net.zero_grad(set_to_none=True)
+        if verify:
+            probe = torch.as_tensor(
+                self.stream.read(self.grow_at - 1, 1, min(16, self.config.length))[
+                    :, :-1
+                ],
+                device=self.device,
+            )
+            lm.eval()
+            with torch.autocast(
+                self.device.type, dtype=torch.bfloat16, enabled=probe.is_cuda
+            ):
+                before = lm(probe).logits
+        lm, names = uploop_expand(lm, self.config_final)
+        if verify:
+            with torch.autocast(
+                self.device.type, dtype=torch.bfloat16, enabled=probe.is_cuda
+            ):
+                after = lm(probe).logits
+            self.growth_diff = float((before.float() - after.float()).abs().max())
+            if self.growth_diff != 0:
+                raise RuntimeError(f"UpLoop changed logits by {self.growth_diff}")
+            lm.train()
+        # Insertions rename retained layers. Objects, including optimizer keys,
+        # keep their identities. Rebuild only the partition and its names.
+        params = dict(lm.named_parameters())
+        fresh = {params[name] for name in names}
+        opts = build_optimizers(
+            self.net, len(self.steps), self.config.golfo, inserted=fresh
+        )
+        for key, opt in self.opts.items():
+            opts[key].state.update(opt.state)
+        self.opts = opts
+        current = {module: name for name, module in lm.named_modules()}
+        for table in (self.dashboard.loads, self.dashboard.last_seen):
+            remapped = {current[old_modules[name]]: v for name, v in table.items()}
+            table.clear()
+            table.update(remapped)
 
     def save(self) -> None:
         temp = self.output / "resume.tmp"
         torch.save(
             {
                 "config": asdict(self.config),
+                "growth_diff": self.growth_diff,
                 "net": self.net.state_dict(),
                 "opts": {k: v.state_dict() for k, v in self.opts.items()},
                 "schedule": self.schedule.state_dict(),
@@ -443,6 +344,7 @@ class Trainer:
                 "guard": asdict(self.guard),
                 "index": self.index,
                 "measured": self.measured,
+                "phase_a_measured": self.phase_a_measured,
                 "kd_flops": self.kd_flops,
                 "history": self.history,
                 "skipped_steps": self.skipped_steps,
@@ -468,6 +370,9 @@ class Trainer:
         )
         if state["config"] != asdict(self.config):
             raise ValueError("Incompatible training configuration")
+        self.growth_diff = state["growth_diff"]
+        if self.growth_diff is not None:
+            self._grow(verify=False)
         self.net.load_state_dict(state["net"])
         for name, opt in self.opts.items():
             opt.load_state_dict(state["opts"][name])
@@ -481,6 +386,7 @@ class Trainer:
             for k, t in table.items():
                 table[k] = t.to(self.device)
         self.guard = SpikeGuard(**state["guard"])
+        self.phase_a_measured = state["phase_a_measured"]
         self.skipped_steps = state["skipped_steps"]
         for key in ("index", "measured", "kd_flops", "history", "skips", "nonfinite"):
             setattr(self, key, state[key])
@@ -501,7 +407,14 @@ class Trainer:
         tokens = torch.as_tensor(data, device=self.device)
         meta = self.alignment.batch(rows % len(self.stream), cfg.length, u, cfg.golfo)
         lang, wiki, gaz, snis = [torch.as_tensor(a, device=self.device) for a in meta]
-        self.schedule.prepare(lm, self.opts, u, int(epochs[0]))
+        growth_scale = (
+            min(1.0, (step.start + step.size - self.grow_at) / (0.02 * self.rows))
+            if self.growth_diff is not None
+            else 1.0
+        )
+        self.schedule.prepare(
+            lm, self.opts, u, int(epochs[0]), growth_scale=growth_scale
+        )
         self.net.zero_grad(set_to_none=True)
         selected = defaultdict(list)
         touched = defaultdict(list)
@@ -525,7 +438,9 @@ class Trainer:
                     if ep[0] == ep[-1]
                     else torch.as_tensor(ep, device=self.device)
                 )
-                anti = AntiMemV2AndJha2026Controller(u, epoch, snis[sl], cfg.golfo)
+                anti = AntiMemV2AndJha2026Controller(
+                    u, epoch if cfg.ep2_dropout else 1, snis[sl], cfg.golfo
+                )
                 teacher = None
                 num_teacher = min(n, step.kd - i)
                 if num_teacher > 0:
@@ -547,17 +462,34 @@ class Trainer:
                     ):
                         out = lm(x, return_hidden=True, anti=anti)
                         ntp = self.net.ntp(
-                            out.logits, x, y, u, snis[sl], ref, allowed, anti
-                        )
-                        mtp = self.net.mtp(
-                            out.h_out,
-                            ntp.logits,
-                            lm.get_input_embeddings().weight,
+                            out.logits,
                             x,
                             y,
                             u,
+                            snis[sl],
+                            ref,
+                            allowed,
+                            anti if cfg.anti_mem else None,
+                            fm=self.fm,
+                            start=step.start + i,
                         )
-                        cpl = self.net.cpl(out.hidden_cpl, x, self.index, u)
+                        mtp = (
+                            self.net.mtp(
+                                out.h_out,
+                                ntp.logits,
+                                lm.get_input_embeddings().weight,
+                                x,
+                                y,
+                                u,
+                            )
+                            if self.net.mtp is not None
+                            else out.logits.new_zeros(())
+                        )
+                        cpl = (
+                            self.net.cpl(out.hidden_cpl, x, self.index, u)
+                            if self.net.cpl is not None
+                            else out.logits.new_zeros(())
+                        )
                         kd = (
                             self.schedule.distill(ntp.logits[:num_teacher], teacher, u)
                             * (num_teacher / n)
@@ -582,7 +514,7 @@ class Trainer:
                     if hasattr(module, "update_aux_loss_free_bias"):
                         selected[module].append(module.selected_indices)
                 self.dashboard.routing(lm, self.index + 1)
-                if torch.isfinite(ntp.nll).all():
+                if self.alignment.has_labels and torch.isfinite(ntp.nll).all():
                     self.dashboard.observe(
                         step.start + i,
                         len(self.stream),
@@ -619,7 +551,8 @@ class Trainer:
                     else None
                 )
                 relative[name] = step_optimizer(opt, ids, log)
-            self.net.cpl.update_ema(u)
+            if self.net.cpl is not None:
+                self.net.cpl.update_ema(u)
             _balance(snis, u, selected)
         else:
             self.skips += 1
@@ -644,7 +577,7 @@ class Trainer:
             else None,
         }
 
-    def run(self, stop_after: int | None = None) -> dict:
+    def run(self, stop_after: int | None = None, *, save_on_stop: bool = True) -> dict:
         cfg = self.config
         if not self.index and (
             self.log.exists() or (self.output / "resume.pt").exists()
@@ -652,24 +585,51 @@ class Trainer:
             raise FileExistsError("Use a new run directory or resume")
         if stop_after is not None and stop_after <= self.index:
             raise ValueError("stop_after must advance training")
+        if self.index == len(self.steps):
+            return json.loads((self.output / "resumen.json").read_text())
+        phase_a_end = next(
+            (s.end for s in self.steps if s.start + s.size == self.grow_at), 0
+        )
         for step in self.steps[self.index : stop_after]:
             previous = self.steps[self.index - 1].end if self.index else 0
             if self.measured + step.end - previous > cfg.limit:
                 raise RuntimeError("Next batch exceeds the remaining FLOP budget")
             log = (self.index + 1) % cfg.log_every == 0 or step.cut == 100
+            validating = self.validate is not None and (
+                step.cut is not None or self.index + 1 == stop_after
+            )
+            log = bool(log or validating)
             metrics = self._batch(step, log)
             self.index += 1
             rows = step.start + step.size
+            if rows <= self.grow_at:
+                self.phase_a_measured = self.measured
+            if rows == self.grow_at:
+                self._grow(verify=True)
             progress = step.end / self.steps[-1].end
             self.schedule.update(self.net.model, progress)
+            if step.cut == 100:
+                self.schedule.apply_soup(self.net.model)
+            if validating:
+                metrics.update(self.validate(self.net.model))
+            a_rows = min(rows, self.grow_at)
+            active = (
+                a_rows * (cfg.phase_a_active_params or cfg.active_params)
+                + (rows - a_rows) * cfg.active_params
+            )
             summary = {
+                "phase_a_flops": min(step.end, phase_a_end),
+                "phase_b_flops": max(0, step.end - phase_a_end),
+                "growth_diff": self.growth_diff,
                 "step": self.index,
                 "tokens": rows * cfg.length,
                 "filas_repetidas": max(0, rows - len(self.stream)),
                 "semilla": cfg.seed,
                 "flops": step.end,
                 "flops_ext_audit_cum": self.measured,
-                "six_nd": 6 * cfg.active_params * rows * cfg.length,
+                "phase_a_measured": self.phase_a_measured,
+                "phase_b_measured": self.measured - self.phase_a_measured,
+                "six_nd": 6 * active * cfg.length,
                 "kd_flops": self.kd_flops,
                 "kd_reserve": self.steps[-1].end // 200,
                 "skips": self.skips,
@@ -698,46 +658,61 @@ class Trainer:
                 )
                 self.dashboard.reset()
             if step.cut:
-                if step.cut == 100:
-                    self.schedule.apply_soup(self.net.model)
                 path = self.output / f"ck_{step.cut:03d}"
                 export(self.net.model, path, self.tokenizer)
                 (path / "training.json").write_text(json.dumps(summary, indent=2))
                 self.save()
-            elif self.index == stop_after:
+            elif save_on_stop and self.index == stop_after:
                 self.save()
         if self.index == len(self.steps):
             summary = json.loads((self.output / "ck_100/training.json").read_text())
-            summary["parcial"] = cfg.length != 1000 or not hasattr(
-                self.net.model, "save_pretrained"
+            summary["parcial"] = (
+                cfg.total_rows is not None
+                or cfg.length != 1000
+                or not hasattr(self.net.model, "save_pretrained")
             )
             (self.output / "resumen.json").write_text(json.dumps(summary, indent=2))
         return summary
 
 
-def config_from_audit(report: dict, track: str, microbatch: int, seed: int) -> Config:
-    """Budget at the final depth with every dispatch going to a real expert."""
-    phase = report[track]["phase_b"]
-    if report["context"] != 1000 or not 1 <= microbatch <= 8:
-        raise ValueError("Expected the 1000-token audit and microbatch size 1..8")
-    # Price in 120 equal units so 1/3 forward passes and all five cuts
-    # are exactly representable. MTP gets 2 units and CPL gets 1.
-    unit = math.ceil(phase["all_real_fcm_per_token"] * 1000 / 120)
-    golfo = track == "golfo"
-    budget = 1_200_000_000_000_000_000 if golfo else 300_000_000_000_000_000
-    return Config(
-        budget,
-        Costs(120 * unit, 2 * unit, unit, 40 * unit),
-        math.ceil(phase["target_six_nd_per_token"] / 6),
-        microbatch=microbatch,
-        golfo=golfo,
-        seed=seed,
-    )
+def initialize_model(
+    config: QuijoteXConfig, tokenizer: Path, expected_params: int, ppmi: Path | None
+) -> nn.Module:
+    """Load spectral rows before converting the sparse tables to BF16."""
+    from safetensors.torch import load_file
+
+    from quijote_x.modeling_quijote_x import QuijoteXForCausalLM
+
+    model = QuijoteXForCausalLM(config, tokenizer_path=tokenizer)
+    if sum(p.numel() for p in model.parameters()) != expected_params:
+        raise ValueError("Model and audit parameter counts differ")
+    if ppmi:
+        weights = load_file(ppmi)
+        for bank in ("exact", "canonical"):
+            getattr(model.chorus, bank).load_state_dict(
+                {"weight": weights[bank + ".weight"]}
+            )
+    groups = model.get_optimizer_param_groups()
+    with torch.no_grad():
+        for p in groups["G4b"] + groups["G4c"]:
+            p.data = p.data.bfloat16()
+    return model
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("shard", "tokenizer", "alignment", "audit", "output"):
+    parser.add_argument("--shard", nargs="+", required=True, type=Path)
+    parser.add_argument("--uploop", action="store_true")
+    parser.add_argument(
+        "--fm",
+        action="store_true",
+        help="Train against strict prefix and out-of-fold FM mixtures",
+    )
+    parser.add_argument(
+        "--phase0", type=Path, default=find_lab_root() / "artifacts/phase0"
+    )
+    parser.add_argument("--max-steps", type=int)
+    for name in ("tokenizer", "alignment", "audit", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--track", choices=("mini", "golfo"), default="mini")
     parser.add_argument("--microbatch", type=int, default=8)
@@ -760,57 +735,41 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
     )
     args = parser.parse_args(argv)
-    from safetensors.torch import load_file
-
-    from quijote_x.config import QuijoteXConfig
-    from quijote_x.gpu_lock import find_lab_root
-    from quijote_x.modeling_quijote_x import QuijoteXForCausalLM
-
     if args.gpu_lock is None:
-        args.gpu_lock = (
-            find_lab_root(Path(__file__)) / "artifacts/gpu.lock"
-            if os.name == "nt"
-            else Path("/tmp/quijote-gpu.lock")
-        )
+        args.gpu_lock = find_lab_root() / "artifacts/gpu.lock"
 
     audit = json.loads(args.audit.read_text(encoding="utf-8"))
-    cfg = config_from_audit(audit, args.track, args.microbatch, args.seed)
+    cfg = config_from_audit(audit, args.track, args.microbatch, args.seed, args.uploop)
     rows = ParquetRows(args.shard)
-    if len(rows) != 500000:
-        parser.error("Expected the original 500,000-row shard")
+    if len(rows) != (2_000_000 if cfg.golfo else 500_000):
+        parser.error("Expected one 500k Mini shard or all four 500k Golfo shards")
     alignment = Alignment.load(args.alignment)
     sizes = byte_lengths(args.tokenizer)
     counts = rows.unigrams(len(sizes))
     reference = PrefixReference.build(rows, alignment) if args.rho else None
+    fm = PrefixReference.raw(rows, args.phase0) if args.fm else None
+    dfa = (
+        load_dfa(args.phase0 / "bpe_product_dfa.safetensors")
+        if args.canonical
+        else None
+    )
+    if cfg.golfo:
+        preset = (
+            QuijoteXConfig.golfo_phase_a if args.uploop else QuijoteXConfig.golfo_final
+        )
+    else:
+        preset = (
+            QuijoteXConfig.mini_phase_a if args.uploop else QuijoteXConfig.mini_final
+        )
+    phase = "phase_a" if args.uploop else "phase_b"
     with gpu_lock(args.gpu_lock):
         torch.manual_seed(cfg.seed)
-        preset = QuijoteXConfig.golfo_final if cfg.golfo else QuijoteXConfig.mini_final
-        model = QuijoteXForCausalLM(
-            preset(use_grouped_mm=False), tokenizer_path=args.tokenizer
+        model = initialize_model(
+            preset(),
+            args.tokenizer,
+            audit[args.track][phase]["parameters"],
+            None if args.resume else args.ppmi,
         )
-        if (
-            sum(p.numel() for p in model.parameters())
-            != audit[args.track]["phase_b"]["parameters"]
-        ):
-            raise ValueError("Model and audit parameter counts differ")
-        if args.ppmi and not args.resume:
-            weights = load_file(args.ppmi)
-            for name in ("exact", "canonical"):
-                getattr(model.chorus, name).load_state_dict(
-                    {"weight": weights[name + ".weight"]}
-                )
-        # Keep dense master weights in FP32 and only store row tables in BF16.
-        groups = model.get_optimizer_param_groups()
-        with torch.no_grad():
-            for p in groups["G4b"] + groups["G4c"]:
-                p.data = p.data.bfloat16()
-        canonical = None
-        if args.canonical:
-            from phase0.bpe_product_dfa import BPEProductDFA
-
-            canonical = (
-                BPEProductDFA.from_tokenizer_json(args.tokenizer).cuda().get_valid_mask
-            )
         trainer = Trainer(
             model.cuda(),
             rows,
@@ -820,12 +779,13 @@ def main(argv: list[str] | None = None) -> None:
             cfg,
             args.output,
             tokenizer=args.tokenizer,
-            canonical=canonical,
+            canonical=dfa.cuda().get_valid_mask if dfa is not None else None,
+            fm=fm,
             reference=reference,
         )
         if args.resume:
             trainer.resume()
-        print(json.dumps(trainer.run(), indent=2))
+        print(json.dumps(trainer.run(args.max_steps), indent=2))
 
 
 if __name__ == "__main__":
