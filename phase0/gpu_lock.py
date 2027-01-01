@@ -1,27 +1,11 @@
-"""Coordinate with other local sessions via the shared exclusive lockfile."""
+"""Use the same exclusive lock for Phase 0 and Quijote-X CUDA work."""
 
-import os
-import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
+
+from quijote_x.gpu_lock import gpu_lock as acquire
 
 from .corpus import OUTPUT
 
 
-@contextmanager
-def gpu_lock() -> Iterator[None]:
-    path = OUTPUT.parent / "gpu.lock"
-    while True:
-        try:
-            lock = path.open("x", encoding="ascii")
-        except FileExistsError:
-            time.sleep(2)
-        else:
-            break
-    try:
-        with lock:
-            lock.write(str(os.getpid()))
-            lock.flush()
-            yield
-    finally:
-        path.unlink()
+def gpu_lock() -> AbstractContextManager[None]:
+    return acquire(OUTPUT.parent / "gpu.lock")

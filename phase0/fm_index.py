@@ -369,9 +369,13 @@ class BlockQuery(_Query):
 class HybridFMIndex(torch.nn.Module):
     """Training-only bank. Export a separate prefix index at each checkpoint."""
 
-    def __init__(self, full: WaveletFMIndex, shards: list[WaveletFMIndex]):
+    def __init__(self, full: WaveletFMIndex | None, shards: list[WaveletFMIndex]):
         super().__init__()
-        if len(shards) != 20 or any(type(i) is not type(full) for i in shards):
+        if (
+            len(shards) != 20
+            or any(type(i) is not type(shards[0]) for i in shards)
+            or (full is not None and type(full) is not type(shards[0]))
+        ):
             raise ValueError("Expected 20 blocks of the same view")
         self.full = full
         self.shards = torch.nn.ModuleList(shards)
@@ -400,4 +404,9 @@ class HybridFMIndex(torch.nn.Module):
             raise ValueError("Expected a zero-based block and one-based epoch")
         if epoch == 1:
             return BlockQuery([(self.shards[i], 1) for i in range(block)])
+        if self.full is None:
+            # Avoid a second corpus-sized index and its suffix-array workspace.
+            return BlockQuery(
+                [(shard, 1) for i, shard in enumerate(self.shards) if i != block]
+            )
         return BlockQuery([(self.full, 1), (self.shards[block], -1)])

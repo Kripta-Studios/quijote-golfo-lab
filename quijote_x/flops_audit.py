@@ -85,7 +85,9 @@ def audit_phase(
     docs = torch.zeros_like(ids)
     counter = FlopCounterMode(display=False)
     with sdpa_kernel(SDPBackend.MATH):
-        if ids.is_cuda:
+        if not config.use_chorus:
+            chorus = None
+        elif ids.is_cuda:
             bank = ChorusBank(config)
             bank.load_tokenizer(
                 find_lab_root(Path(__file__))
@@ -101,12 +103,13 @@ def audit_phase(
             with counter:
                 model.chorus(ids.to("meta")).sum().backward()
             chorus = torch.randn(1, length, config.d_ch, requires_grad=True)
-        record("chorus_lookup", counter)
+        if chorus is not None:
+            record("chorus_lookup", counter)
         emb = nn.Embedding(config.vocab_size, d)
         h = emb(ids).detach().unsqueeze(2).repeat(1, 1, 2, 1)
         v0 = None
         for i, experts in enumerate(config.expert_counts):
-            if i in config.injection_layers:
+            if chorus is not None and i in config.injection_layers:
                 injector = FactorEngramInjector(config)
                 with counter:
                     delta = injector(h.requires_grad_().mean(2), chorus, docs)
@@ -128,10 +131,12 @@ def audit_phase(
 
         state = h.mean(2).requires_grad_()
         readout = ReadoutSkip(d, eps=config.rms_norm_eps)
-        bilinear = BilinearEngramToLogits(config)
+        bilinear = BilinearEngramToLogits(config) if chorus is not None else None
         with counter:
             output = readout(state, state, state, state)
-            logits = nn.functional.linear(output, emb.weight) + bilinear(output, chorus)
+            logits = nn.functional.linear(output, emb.weight)
+            if bilinear is not None:
+                logits = logits + bilinear(output, chorus)
             logits.sum().backward()
         record("readout_and_heads", counter)
 
