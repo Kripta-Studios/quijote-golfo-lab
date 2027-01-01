@@ -198,7 +198,7 @@ struct Output {
 };
 
 extern "C" int predict(const Matrix *views, int count, int k, const uint16_t *ids, int batch,
-                        int width, int order, double discount, double theta, const Output *output) {
+                        int width, int order, int min_order, double discount, double theta, const Output *output) {
     vector<Histogram> cache(V);
     int written = 0;
     const int chunk = 64;
@@ -240,7 +240,10 @@ extern "C" int predict(const Matrix *views, int count, int k, const uint16_t *id
             double backoff = 1;
             for (int j = int(contexts.size()) - 1; j >= 0; --j) {
                 auto &run = contexts[j];
-                int repeats = run.last - (j ? contexts[j - 1].last : 0);
+                if (run.last < min_order)
+                    break;
+                int previous = j ? contexts[j - 1].last : 0;
+                int repeats = run.last - std::max(previous, min_order - 1);
                 auto &hist = cache[token];
                 if (!j && k <= 64) {
                     call_once(hist.ready, [&]() {

@@ -260,7 +260,7 @@ extern "C" int morph_find(const Tables *tables, const Byte *key) {
 
 extern "C" void morph_query(const Token *ids, int rows, int cols, const Alphabet *abc,
                             const Tables *tables, int *tokens, float *mass, float *scale,
-                            Byte *pending) {
+                            Byte *pending, float theta) {
     #pragma omp parallel for if(rows >= 4) num_threads(std::max(1, std::min(rows, omp_get_max_threads())))
     for (int row = 0; row < rows; ++row) {
         Word state;
@@ -269,7 +269,7 @@ extern "C" void morph_query(const Token *ids, int rows, int cols, const Alphabet
             pending[t] = state.dec.remaining;
             int node = tables->find(state.key);
             if (node < 0) continue;
-            float denom = float(tables->totals[node]) + tables->types[node];
+            float denom = float(tables->totals[node]) + tables->types[node] + theta;
             int begin = tables->choice_offsets[node], kept = 0;
             for (int i = begin; i < tables->choice_offsets[node + 1]; ++i) {
                 auto p = int64_t(t) * K + (i - begin);
@@ -277,7 +277,7 @@ extern "C" void morph_query(const Token *ids, int rows, int cols, const Alphabet
                 mass[p] = tables->counts[i] / denom;
                 kept += tables->counts[i];
             }
-            scale[t] = float(tables->totals[node] - kept + tables->types[node]) / denom;
+            scale[t] = (float(tables->totals[node] - kept + tables->types[node]) + theta) / denom;
         }
     }
 }

@@ -137,3 +137,15 @@ def test_real_bpe_stream_matches_character_boundaries() -> None:
     assert len(trie.totals) == len(expected)
     for key, counts in expected.items():
         assert trie.continuations(key) == counts
+
+
+def test_morph_smoothing(alphabet, monkeypatch):
+    ids = torch.tensor([byte_row(" abcd", alphabet)] * 6)
+    idx = MorphSuffixTrie.build_from_tokens(ids)
+    p = torch.full((*ids.shape, VOCAB_SIZE), 1 / VOCAB_SIZE)
+    old = idx.query_batch(ids, p)
+    assert torch.equal(old, idx.query_batch(ids, p, theta_morph=0))
+    new = idx.query_batch(ids, p, theta_morph=16)
+    assert 0 < (new - p).abs().max() < (old - p).abs().max()
+    monkeypatch.setattr("phase0.morph_trie._native", lambda: None)
+    torch.testing.assert_close(new, idx.query_batch(ids, p, theta_morph=16))

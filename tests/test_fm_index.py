@@ -171,3 +171,19 @@ def test_rejects_malformed_checkpoint_and_prefix():
     with pytest.raises(ValueError):
         WaveletFMIndex(**state)
     assert not WaveletFMIndex.build_from_tokens([[2, 3]], n_rows=0).counts([2])
+
+
+@pytest.mark.parametrize("cls", [WaveletFMIndex, CanonicalFMIndex])
+@pytest.mark.parametrize("minimum", [1, 3, 5, 8])
+def test_min_order_parity(cls, minimum, monkeypatch):
+    ids = torch.tensor([[2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3]])
+    idx = cls.build_from_tokens(ids)
+    p = torch.full((*ids.shape, VOCAB_SIZE), 1 / VOCAB_SIZE)
+    expected = idx.query_batch(ids, p, min_order=minimum)
+    if minimum == 1:
+        assert torch.equal(expected, idx.query_batch(ids, p))
+    assert torch.equal(expected[:, : minimum - 1], p[:, : minimum - 1])
+    assert not torch.equal(expected[:, 7], p[:, 7])
+    monkeypatch.setattr("phase0.fm_index._queries", lambda: None)
+    actual = idx.query_batch(ids, p, min_order=minimum)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)

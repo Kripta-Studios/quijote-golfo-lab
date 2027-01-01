@@ -62,7 +62,7 @@ def _queries() -> ct.CDLL | None:
     if lib is None:
         return None
     lib.counts.argtypes = [P, I, I, P, I, P]
-    lib.predict.argtypes = [P, I, I, P, I, I, I, ct.c_double, ct.c_double, P]
+    lib.predict.argtypes = [P, I, I, P, I, I, I, I, ct.c_double, ct.c_double, P]
     lib.predict.restype = I
     lib.new_sparse.argtypes = [I]
     lib.new_sparse.restype = P
@@ -122,6 +122,7 @@ class _Query:
         base_probs: Tensor,
         *,
         max_order: int | None = None,
+        min_order: int = 1,
         top_k: int | None = 64,
         discount: float = 0.5,
         theta: float = 1.0,
@@ -136,6 +137,7 @@ class _Query:
         if (
             not 0 <= discount < 1
             or not 0 <= theta < float("inf")
+            or min_order < 1
             or (max_order is not None and max_order < 1)
         ):
             raise ValueError("Invalid smoothing or context length")
@@ -147,7 +149,9 @@ class _Query:
         lib = _queries()
         p = base_probs.float()
         if lib is None:
-            sparse = Search(self._sources(), k).predict(ids, order, discount, theta)
+            sparse = Search(self._sources(), k).predict(
+                ids, order, discount, theta, min_order
+            )
         else:
             args = (
                 matrices,
@@ -156,6 +160,7 @@ class _Query:
                 ids.ctypes.data,
                 *ids.shape,
                 order,
+                min_order,
                 discount,
                 theta,
             )

@@ -1,4 +1,5 @@
 import importlib
+import os
 from contextlib import nullcontext
 
 import pytest
@@ -45,6 +46,8 @@ def test_verifier_files_only(tmp_path, monkeypatch):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @torch.inference_mode()
 def test_composite_meta_roundtrip(tmp_path, device):
+    if device == "cuda" and os.getenv("CUDA_VISIBLE_DEVICES") == "-1":
+        pytest.skip("CPU only")
     with gpu_lock() if device == "cuda" else nullcontext():
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("CUDA not available")
