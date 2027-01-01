@@ -252,3 +252,34 @@ def test_illegal_only_expert_falls_back_to_neural(model):
     actual = model(ids).logits
     assert torch.equal(actual, expected)
     assert torch.isfinite(actual).all() and (actual[..., 11].exp() == 0).all()
+
+
+def test_prepared_run_rejects_stale_config(tmp_path, monkeypatch):
+    import json
+
+    from phase0 import benchmark
+
+    out = tmp_path / "baseline"
+    dest = out / "baseline_stage1"
+    dest.mkdir(parents=True)
+    (out / "frozen_v2.json").write_text(json.dumps({"1": {"params": {}}}))
+    (dest / "config.json").write_text(json.dumps({"stage": 0}))
+    monkeypatch.setattr(benchmark, "OUT", tmp_path)
+    with pytest.raises(ValueError, match="Stale"):
+        benchmark.run("baseline", [1], 4, prepared=True)
+
+
+def test_failed_gate_prevents_official_run(tmp_path, monkeypatch):
+    from phase0 import benchmark
+
+    def reject(model, output):
+        raise RuntimeError("Strict gate failed")
+
+    monkeypatch.setattr(benchmark, "gate", reject)
+    monkeypatch.setattr(
+        benchmark.subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("Unexpected evaluation"),
+    )
+    with pytest.raises(RuntimeError, match="Strict gate failed"):
+        benchmark.evaluate_checkpoint(tmp_path, tmp_path, 0, 8)

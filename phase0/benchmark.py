@@ -59,6 +59,8 @@ def gate(model: Path, output: Path) -> None:
                 [
                     sys.executable,
                     "-I",
+                    "-X",
+                    "faulthandler",
                     Path(__file__).with_name("isolated.py"),
                     isolated,
                     REPO / "leaderboard",
@@ -131,7 +133,12 @@ def diagnostics(anchor: str, stage: int, reference: str = "raw") -> None:
 
 
 def run(
-    anchor: str, stages: list[int], batch: int, diagnostics_only: bool = False
+    anchor: str,
+    stages: list[int],
+    batch: int,
+    diagnostics_only: bool = False,
+    *,
+    prepared: bool = False,
 ) -> None:
     out = OUT / anchor
     for stage in stages:
@@ -139,7 +146,29 @@ def run(
         model = out / f"{anchor}_stage{stage}"
         if not diagnostics_only:
             if not list((out / name).rglob("results_*.json")):
-                model = export(anchor, stage)
+                if not prepared:
+                    # Release the exporter's mapped checkpoint and native allocations
+                    # before starting the independent verifier process.
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "phase0.benchmark",
+                            anchor,
+                            str(stage),
+                            "--export-only",
+                        ],
+                        check=True,
+                    )
+                cfg = json.loads((model / "config.json").read_text())
+                frozen = json.loads((out / "frozen_v2.json").read_text())[str(stage)]
+                if (
+                    cfg["stage"] != stage
+                    or cfg["params"] != frozen["params"]
+                    or cfg["use_dfa"] != bool(stage)
+                    or cfg["index_experts"] != frozen.get("index_experts", [])
+                ):
+                    raise ValueError(f"Stale {model.name} export")
                 evaluate_checkpoint(model, out, stage, batch)
             if (
                 not (out / f"verify_{stage}.json").exists()
@@ -165,5 +194,18 @@ if __name__ == "__main__":
     parser.add_argument("stages", nargs="*", type=int, default=list(STAGES))
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--diagnostics", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export-only", action="store_true")
+    mode.add_argument("--prepared", action="store_true")
     args = parser.parse_args()
-    run(args.anchor, args.stages, args.batch, args.diagnostics)
+    if args.export_only:
+        for stage in args.stages:
+            print(export(args.anchor, stage), flush=True)
+    else:
+        run(
+            args.anchor,
+            args.stages,
+            args.batch,
+            args.diagnostics,
+            prepared=args.prepared,
+        )
