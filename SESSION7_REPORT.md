@@ -25,6 +25,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 | Arm | Tokens | Charged FLOPs | Routed FLOPs | tok/s | Peak GB | Weighted BPB | Pooled BPB | Skips |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Dense | 16796000 | 9839658995712000 | — | 35128.42 | 7.1177 | 2.5697114 | 2.3920117 | 0 |
+| M0 | 31344000 | 9839641041567800 | 9526999683104768 | 5125.49 | 9.8860 | 1.7593044 | 1.6782989 | 3 |
 
 Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
 
@@ -34,18 +35,20 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 
 | Pair | Δ | 95% CI | P(Δ>0) | Excluir top 5 |
 |---|---:|---:|---:|---:|
+| M0 vs Dense | -810.4070 | [-821.3470, -799.8234] | 0.0000 | -814.8754 |
 
 ## Validation breakdown
 
 | Arm | Bytes | ES | CA | GL | EU | Web | Wiki | Gazette |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Dense | 7988284 | 2.250930 | 2.877947 | 2.645880 | 2.822869 | 2.377825 | 2.453358 | 2.399888 |
+| M0 | 7988284 | 1.613722 | 1.856676 | 1.800968 | 1.911433 | 1.679000 | 1.677166 | 1.631290 |
 
 Gazette has 15 packed rows. Treat this subset as exploratory.
 
 ## Decisions
 
-- G1 M0 · pending
+- G1 M0 · GO
 - G2 UltraMem + Chorus + DFA · pending
 - G3 HTSS + CPL · pending
 - G4 DistAlign + FM-RHO · pending
@@ -56,8 +59,13 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
 
 ~~~json
 {
-  "gates": {},
-  "evidence": {},
+  "gates": {
+    "G1": true
+  },
+  "evidence": {
+    "entropy": 0.9827783223943263,
+    "dead": 0
+  },
   "parent": "m2",
   "winner": null
 }
