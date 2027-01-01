@@ -228,3 +228,84 @@ def test_six_route_choices() -> None:
         + [[0]] * 2
     )
     torch.testing.assert_close(weights.sum(-1), torch.ones(12))
+
+
+def test_optimizer_controls_and_zero_counts() -> None:
+    from train.hybrid_optim import WSDSCooldownSoupAndEMA, build_optimizers
+    from train.telemetry import num_zeros
+
+    model = Model(Config.tiny_smoke(engram_v2=True))
+    opts = build_optimizers(
+        model,
+        20,
+        wd_lr_squared=True,
+        chorus_lr_mult=3.0,
+        engram_wd_zero=True,
+        max_emb_row_norm=3.0,
+    )
+    sched = WSDSCooldownSoupAndEMA()
+    sched.prepare(model, opts, 0.95, 2)
+    for name in ("soap", "muon"):
+        g = opts[name].param_groups[0]
+        assert g["weight_decay"] == pytest.approx(g["wd2"] * sched.lr_scale(0.95))
+    for group in opts["rowadam"].param_groups:
+        if group["chorus"]:
+            assert group["weight_decay"] == 0
+            assert group["base_lr"] == pytest.approx(0.0045)
+        elif "values" in group["param_names"][0]:
+            assert group["weight_decay"] == 0.08 and group["base_lr"] == 0.004
+    with torch.no_grad():
+        model.emb.weight[0].fill_(4.0)
+        model.emb.weight[1].fill_(0.1)
+    model.emb.weight.grad = torch.zeros_like(model.emb.weight)
+    opts["G3a"].step()
+    assert model.emb.weight.norm(dim=1).max() <= 3.000001
+    assert model.emb.weight[1].norm() < 1
+    for p in (model.layers[2].sparse.moe.experts.W_up, model.chorus.exact.weight):
+        p.grad = torch.zeros_like(p)
+        p.grad[::2] = 1
+    assert num_zeros(model) == {"experts": 0.5, "memory": 0.5}
+
+
+def test_fast_ema_resume() -> None:
+    from train.hybrid_optim import WSDSCooldownSoupAndEMA
+
+    m = torch.nn.Linear(1, 1, bias=False)
+    m.weight.data.zero_()
+    sched = WSDSCooldownSoupAndEMA(fast_ema=True)
+    sched.update(m, 0.8)
+    resumed = WSDSCooldownSoupAndEMA(fast_ema=True)
+    resumed.load_state_dict(sched.state_dict())
+    m.weight.data.fill_(1)
+    resumed.update(m, 0.85)
+    assert resumed.ema["weight"].item() == pytest.approx(10 / 11)
+
+
+def test_epoch_floor_blanking_and_confidence() -> None:
+    from train.losses import AntiMemV2AndJha2026Controller, CanonicalNTPLoss
+    from train.train_quijote import _regularize
+
+    model = Model(Config.tiny_smoke())
+    x = torch.tensor([[2, 3, 1], [3, 4, 1]])
+    baseline = model.emb(x)
+    anti = AntiMemV2AndJha2026Controller(
+        0.999, torch.tensor([1, 2]), torch.ones_like(x).float()
+    )
+    with _regularize(
+        model, anti, dropout=False, noise=False, mem_floor=0.18, lexical_blanking=1.0
+    ):
+        mem = model.layers[2].sparse.memory
+        for rate in (mem.ultramem_slot_dropout, model.chorus.dropout):
+            keep = torch.full((2, 3, 1), 0.17) >= rate
+            assert keep[0].all() and not keep[1].any()
+        blank = model.emb(x)
+        assert torch.equal(blank[0], baseline[0])
+        assert blank[1, :2].count_nonzero() == 0
+        assert torch.equal(blank[1, 2], baseline[1, 2])
+    assert model.chorus.dropout == mem.ultramem_slot_dropout == 0
+    logits = torch.randn(2, 3, 6, requires_grad=True)
+    result = CanonicalNTPLoss(conf_reweight=True)(logits, x, x, 0.6)
+    p = logits.softmax(-1).gather(-1, x.unsqueeze(-1)).squeeze(-1)
+    w = 0.35 + (1 - p) ** 0.25
+    torch.testing.assert_close(result.weights, w / w.mean(-1, True))
+    assert not result.weights.requires_grad

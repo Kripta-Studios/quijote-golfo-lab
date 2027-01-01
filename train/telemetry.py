@@ -15,6 +15,30 @@ def write_metrics(path: Path, record: dict) -> None:
         file.write(line + "\n")
 
 
+@torch.no_grad()
+def num_zeros(model: nn.Module) -> dict[str, float]:
+    """Element-weighted fractions including untouched rows, without densifying COO."""
+    nonzero: dict[str, list[Tensor]] = {}
+    totals: dict[str, int] = {}
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        if ".experts." in name:
+            key = "experts"
+        elif name.startswith("chorus.") or name.endswith(
+            ("memory.values", "memory.keys_1", "memory.keys_2")
+        ):
+            key = "memory"
+        else:
+            continue
+        grad = p.grad.coalesce().values() if p.grad.is_sparse else p.grad
+        nonzero.setdefault(key, []).append(grad.count_nonzero())
+        totals[key] = totals.get(key, 0) + p.numel()
+    return {
+        k: 1 - int(torch.stack(parts).sum()) / totals[k] for k, parts in nonzero.items()
+    }
+
+
 def gradient_cosine(primary: Tensor, auxiliary: Tensor, tap: Tensor) -> float | None:
     if not auxiliary.requires_grad:
         return None

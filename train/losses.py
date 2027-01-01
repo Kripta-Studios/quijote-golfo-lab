@@ -143,8 +143,11 @@ class _LogPartition(torch.autograd.Function):
 class CanonicalNTPLoss(nn.Module):
     """Use a causal DFA's [B,T,V] legal set after x, with [V] at document reset."""
 
-    def __init__(self, start_allowed: Tensor | None = None):
+    def __init__(
+        self, start_allowed: Tensor | None = None, *, conf_reweight: bool = False
+    ):
         super().__init__()
+        self.conf_reweight = conf_reweight
         self.register_buffer("start_allowed", start_allowed)
 
     def forward(
@@ -183,6 +186,10 @@ class CanonicalNTPLoss(nn.Module):
             mix = fm.mix(start, x, y, logits)
             drop = torch.rand(nll.shape, device=nll.device) < 0.30
             objective = torch.where(drop, nll, 0.5 * (nll + mix))
+        if self.conf_reweight:
+            joint = mix if fm is not None else nll
+            confidence = 0.35 + (1 - (-joint.detach()).exp()).clamp_min(0).pow(0.25)
+            weights = weights * (confidence / confidence.mean(-1, keepdim=True))
         total = (objective * weights).mean() + (
             1e-4 - 8e-5 * _ramp(u, 0.95, 1)
         ) * z_loss

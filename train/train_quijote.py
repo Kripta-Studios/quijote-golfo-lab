@@ -44,6 +44,7 @@ from train.telemetry import (
     Dashboard,
     grad_norm,
     gradient_cosine,
+    num_zeros,
     parameter_grad_norm,
     step_optimizer,
     write_metrics,
@@ -157,7 +158,7 @@ class Objectives(nn.Module):
         super().__init__()
         self.model = model
         dim = model.get_input_embeddings().embedding_dim
-        self.ntp = CanonicalNTPLoss()
+        self.ntp = CanonicalNTPLoss(conf_reweight=cfg.conf_reweight)
         self.mtp = (
             HTSSSoftMTPLoss(dim, unigram, 160 if cfg.golfo else 128)
             if cfg.htss
@@ -251,6 +252,8 @@ def _regularize(
     *,
     dropout: bool = True,
     noise: bool = True,
+    mem_floor: float = 0.0,
+    lexical_blanking: float = 0.0,
 ) -> Iterator[None]:
     """Session 3 exposes scalar dropout settings on router, memory and Chorus."""
     if not anti.active or not hasattr(model, "layers"):
@@ -263,10 +266,30 @@ def _regularize(
         "ultramem_slot_dropout": 0.18 if anti.golfo else 0.30,
     }
     rates = {k: _TokenRate(v * scale) for k, v in rates.items() if dropout}
+    floor = (scale > 0) * mem_floor
+    if mem_floor:
+        rates["ultramem_slot_dropout"] = _TokenRate(
+            torch.maximum(
+                floor,
+                (0.18 if anti.golfo else 0.30) * scale
+                if dropout
+                else torch.zeros_like(scale),
+            )
+        )
     old = []
-    hook = model.get_input_embeddings().register_forward_hook(
-        lambda m, a, y: anti.neftune(y) if noise else y
-    )
+
+    def perturb(m: nn.Module, args: tuple[Tensor, ...], output: Tensor) -> Tensor:
+        result = anti.neftune(output) if noise else output
+        if lexical_blanking:
+            mask = (
+                (torch.rand_like(scale) < lexical_blanking)
+                & (scale > 0)
+                & (args[0] > 1)
+            )
+            result = result.masked_fill(mask.unsqueeze(-1), 0)
+        return result
+
+    hook = model.get_input_embeddings().register_forward_hook(perturb)
     try:
         for m in model.modules():
             for attr, rate in rates.items():
@@ -274,12 +297,16 @@ def _regularize(
                     old.append((m, attr, getattr(m, attr)))
                     setattr(m, attr, rate)
             if (
-                dropout
+                (dropout or mem_floor)
                 and m is getattr(model, "chorus", None)
                 and hasattr(m, "dropout")
             ):
                 old.append((m, "dropout", m.dropout))
-                m.dropout = _TokenRate((0.12 if anti.golfo else 0.20) * scale)
+                m.dropout = _TokenRate(
+                    torch.maximum(floor, (0.12 if anti.golfo else 0.20) * scale)
+                    if dropout
+                    else floor
+                )
         yield
     finally:
         hook.remove()
@@ -351,14 +378,10 @@ class Trainer:
                 or torch.cuda.get_device_properties(self.device).total_memory
                 < 24 * 1024**3
             )
-        self.schedule = WSDSCooldownSoupAndEMA(config.golfo, cpu_offload=offload)
-        self.opts = build_optimizers(
-            self.net,
-            len(self.steps),
-            config.golfo,
-            soap_freq=config.soap_freq,
-            cpu_momentum=offload,
+        self.schedule = WSDSCooldownSoupAndEMA(
+            config.golfo, cpu_offload=offload, fast_ema=config.fast_ema
         )
+        self.opts = self._optimizers()
         self.profile = None
         if isinstance(getattr(model, "config", None), QuijoteXConfig):
             if config.grad_ckpt:
@@ -374,6 +397,22 @@ class Trainer:
         self.skipped_steps: list[int] = []
         self.history: list[float | None] = []
         self.nonfinite = 0
+
+    def _optimizers(
+        self, inserted: set[Tensor] | None = None
+    ) -> dict[str, torch.optim.Optimizer]:
+        return build_optimizers(
+            self.net,
+            len(self.steps),
+            self.config.golfo,
+            inserted=inserted,
+            cpu_momentum=self.schedule.cpu_offload,
+            soap_freq=self.config.soap_freq,
+            wd_lr_squared=self.config.wd_lr_squared,
+            max_emb_row_norm=self.config.max_emb_row_norm,
+            engram_wd_zero=self.config.engram_wd_zero,
+            chorus_lr_mult=self.config.chorus_lr_mult,
+        )
 
     @torch.no_grad()
     def _grow(self, *, verify: bool) -> None:
@@ -406,14 +445,7 @@ class Trainer:
         # keep their identities. Rebuild only the partition and its names.
         params = dict(lm.named_parameters())
         fresh = {params[name] for name in names}
-        opts = build_optimizers(
-            self.net,
-            len(self.steps),
-            self.config.golfo,
-            inserted=fresh,
-            cpu_momentum=self.schedule.cpu_offload,
-            soap_freq=self.config.soap_freq,
-        )
+        opts = self._optimizers(fresh)
         for key, opt in self.opts.items():
             opts[key].state.update(opt.state)
         self.opts = opts
@@ -464,7 +496,7 @@ class Trainer:
         state = torch.load(
             self.output / "resume.pt", map_location="cpu", weights_only=True
         )
-        if state["config"] != asdict(self.config):
+        if asdict(Config(**state["config"])) != asdict(self.config):
             raise ValueError("Incompatible training configuration")
         self.growth_diff = state["growth_diff"]
         if self.growth_diff is not None:
@@ -566,7 +598,14 @@ class Trainer:
                 if self.reference and u < 0.95
                 else None
             )
-            with _regularize(lm, anti, dropout=cfg.ep2_dropout, noise=cfg.anti_mem):
+            with _regularize(
+                lm,
+                anti,
+                dropout=cfg.ep2_dropout,
+                noise=cfg.anti_mem,
+                mem_floor=cfg.ep2_mem_dropout,
+                lexical_blanking=cfg.lexical_blanking,
+            ):
                 with torch.autocast(
                     self.device.type, dtype=torch.bfloat16, enabled=x.is_cuda
                 ):
@@ -689,6 +728,7 @@ class Trainer:
             "loss": self.history[-1],
             "components": losses.tolist() if finite else None,
             "grad_cos_aux_ntp": cosine if finite else None,
+            "num_zeros": num_zeros(lm) if cfg.log_num_zeros else None,
             "grad_norm": {k: float(v) if finite else None for k, v in norms.items()},
             "param_abs_max": {
                 name: float(
@@ -883,7 +923,9 @@ def runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--soap-freq", type=int, default=10)
     parser.add_argument("--flop-audit-every", type=int, default=0)
     parser.add_argument("--vram-fraction", type=float)
-    for name in ("cpu-offload", "anti-mem", "ep2-dropout"):
+    parser.add_argument("--ep2-mem-dropout", type=float)
+    parser.add_argument("--lexical-blanking", type=float, nargs="?", const=0.1)
+    for name in ("cpu-offload", "anti-mem", "ep2-dropout", "fast-ema", "conf-reweight"):
         parser.add_argument("--" + name, action=argparse.BooleanOptionalAction)
 
 
@@ -903,6 +945,16 @@ def runtime_config(cfg: Config, args: argparse.Namespace) -> Config:
         cpu_offload=args.cpu_offload,
         anti_mem=cfg.anti_mem if args.anti_mem is None else args.anti_mem,
         ep2_dropout=cfg.ep2_dropout if args.ep2_dropout is None else args.ep2_dropout,
+        fast_ema=cfg.fast_ema if args.fast_ema is None else args.fast_ema,
+        conf_reweight=cfg.conf_reweight
+        if args.conf_reweight is None
+        else args.conf_reweight,
+        ep2_mem_dropout=cfg.ep2_mem_dropout
+        if args.ep2_mem_dropout is None
+        else args.ep2_mem_dropout,
+        lexical_blanking=cfg.lexical_blanking
+        if args.lexical_blanking is None
+        else args.lexical_blanking,
     )
 
 

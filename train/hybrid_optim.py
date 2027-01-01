@@ -74,7 +74,9 @@ class FullTwoSidedSOAP(_MixedOptimizer):
         lr: float = 0.0015,
         weight_decay: float = 0.1,
         freq: int = 10,
+        wd_lr_squared: bool = False,
     ):
+        self.wd_lr_squared = wd_lr_squared
         if freq < 1:
             raise ValueError("SOAP frequency must be positive")
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "freq": freq})
@@ -191,7 +193,9 @@ class NorMuonPolarExpress3D(_MixedOptimizer):
         weight_decay: float = 0.05,
         *,
         cpu_momentum: bool = False,
+        wd_lr_squared: bool = False,
     ):
+        self.wd_lr_squared = wd_lr_squared
         self.cpu_momentum = cpu_momentum
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay})
         self.pe_ortho_err = torch.tensor(0.0)
@@ -327,10 +331,20 @@ class RowAdamINT8Sparse(_MixedOptimizer):
         lr: float = 0.004,
         weight_decay: float = 0.0,
         chorus: bool = False,
+        *,
+        engram_wd_zero: bool = False,
+        chorus_lr_mult: float = 1.0,
     ):
         super().__init__(
             params, {"lr": lr, "weight_decay": weight_decay, "chorus": chorus, "u": 0.0}
         )
+        for group in self.param_groups:
+            if group["chorus"]:
+                group["lr"] *= chorus_lr_mult
+                if "base_lr" in group:
+                    group["base_lr"] *= chorus_lr_mult
+                if engram_wd_zero:
+                    group.update(weight_decay=0.0, wd1=0.0, wd2=0.0)
 
     def load_state_dict(self, state_dict: dict) -> None:
         super().load_state_dict(state_dict)
@@ -460,6 +474,10 @@ def build_optimizers(
     inserted: set[Tensor] | None = None,
     soap_freq: int = 10,
     cpu_momentum: bool = False,
+    wd_lr_squared: bool = False,
+    max_emb_row_norm: float | None = None,
+    engram_wd_zero: bool = False,
+    chorus_lr_mult: float = 1.0,
 ) -> dict[str, Optimizer]:
     """Partition by identity, including tied embeddings and train-only projectors."""
     # Each tuple is (optimizer, Mini LR, Golfo LR, first WD, repeated WD).
@@ -546,9 +564,13 @@ def build_optimizers(
         groups[key].append(group)
     opts: dict[str, Optimizer] = {}
     if "soap" in groups:
-        opts["soap"] = FullTwoSidedSOAP(groups["soap"], freq=soap_freq)
+        opts["soap"] = FullTwoSidedSOAP(
+            groups["soap"], freq=soap_freq, wd_lr_squared=wd_lr_squared
+        )
     if "muon" in groups:
-        opts["muon"] = NorMuonPolarExpress3D(groups["muon"], cpu_momentum=cpu_momentum)
+        opts["muon"] = NorMuonPolarExpress3D(
+            groups["muon"], cpu_momentum=cpu_momentum, wd_lr_squared=wd_lr_squared
+        )
     for key in ("router", "aux", "G3a", "G3b_decay", "G3b_nodecay", "G3c_port_a"):
         if key in groups:
             opts[key] = torch.optim.AdamW(
@@ -558,7 +580,23 @@ def build_optimizers(
                 fused=groups[key][0]["params"][0].is_cuda,
             )
     if "rowadam" in groups:
-        opts["rowadam"] = RowAdamINT8Sparse(groups["rowadam"])
+        opts["rowadam"] = RowAdamINT8Sparse(
+            groups["rowadam"],
+            engram_wd_zero=engram_wd_zero,
+            chorus_lr_mult=chorus_lr_mult,
+        )
+    if max_emb_row_norm is not None:
+        emb = next(
+            m.get_input_embeddings().weight
+            for m in model.modules()
+            if hasattr(m, "get_input_embeddings")
+        )
+
+        @torch.no_grad()
+        def guard_embedding(opt: Optimizer, args: tuple, kwargs: dict) -> None:
+            emb.renorm_(2, 0, max_emb_row_norm)
+
+        opts["G3a"].register_step_post_hook(guard_embedding)
     assigned = [
         p for opt in opts.values() for g in opt.param_groups for p in g["params"]
     ]
@@ -590,7 +628,11 @@ def _teacher_kl(student_logits: Tensor, teacher_logits: Tensor) -> Tensor:
 class WSDSCooldownSoupAndEMA:
     """Update after each step. Fold the three snapshots into one running sum."""
 
-    def __init__(self, golfo: bool = False, *, cpu_offload: bool = True):
+    def __init__(
+        self, golfo: bool = False, *, cpu_offload: bool = True, fast_ema: bool = False
+    ):
+        self.fast_ema = fast_ema
+        self.step = 0
         self.cpu_offload = cpu_offload
         self.batches = (32, 64, 96) if golfo else (24, 48, 64)
         self.ema: dict[str, Tensor] = {}
@@ -623,6 +665,10 @@ class WSDSCooldownSoupAndEMA:
                 group["lr"] = group["base_lr"] * scale
                 if group.get("inserted"):
                     group["lr"] *= growth_scale
+                if getattr(opt, "wd_lr_squared", False):
+                    group["weight_decay"] *= scale * (
+                        growth_scale if group.get("inserted") else 1.0
+                    )
                 if group.get("chorus"):
                     group["lr"] *= min(1.0, max(0.0, (u - 0.015) / 0.015))
         if u >= 0.98:
@@ -632,8 +678,10 @@ class WSDSCooldownSoupAndEMA:
 
     @torch.no_grad()
     def update(self, model: nn.Module, u: float) -> None:
+        self.step += 1
         if u < 0.8:
             return
+        rate = max(10 / (self.step + 9), 0.002) if self.fast_ema else 0.005
         state = _floating_state(model)
         weight = sum(
             w
@@ -646,7 +694,7 @@ class WSDSCooldownSoupAndEMA:
                 self.ema[name] = current.clone()
                 self.snapshots[name] = current * weight
             else:
-                self.ema[name].add_((current - self.ema[name]) * 0.005)
+                self.ema[name].add_((current - self.ema[name]) * rate)
                 if weight:
                     self.snapshots[name].add_(current * weight)
         self.progress = u
@@ -710,9 +758,15 @@ class WSDSCooldownSoupAndEMA:
             value.copy_(mixed.to(dtype=value.dtype))
 
     def state_dict(self) -> dict:
-        return {"ema": self.ema, "snapshots": self.snapshots, "progress": self.progress}
+        return {
+            "ema": self.ema,
+            "snapshots": self.snapshots,
+            "progress": self.progress,
+            "step": self.step,
+        }
 
     def load_state_dict(self, state: dict) -> None:
+        self.step = state.get("step", 0)
         self.ema, self.snapshots, self.progress = (
             state["ema"],
             state["snapshots"],
