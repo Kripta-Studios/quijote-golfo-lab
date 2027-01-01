@@ -28,6 +28,35 @@ __device__ float reduce_block(float x) {
     return x;
 }
 
+// A 16-lane team owns one precision row, kept entirely in registers.
+__global__ void __launch_bounds__(1024) gains(
+    const float* h, const long long* ids, float* gain, int T, int D, double rho
+) {
+    int row = threadIdx.x / 16, lane = threadIdx.x % 16;
+    float p[4];
+    __shared__ float q[64];
+    for (int t = blockIdx.x*T; t < (blockIdx.x+1)*T; ++t) {
+        float dot = 0;
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            int k = j*16+lane;
+            if (t==blockIdx.x*T || ids[t]==1) p[j] = float(row==k);
+            if (k<D && row<D) dot += p[j]*h[t*D+k];
+        }
+        for (int k=8; k; k>>=1)
+            dot += __shfl_xor_sync(0xffffffff,dot,k,16);
+        if (!lane) q[row] = dot;
+        __syncthreads();
+        float denom = reduce_block<false>(threadIdx.x<D ? q[threadIdx.x]*h[t*D+threadIdx.x] : 0);
+        float g = dot / (float(rho)+denom);
+        if (!lane && row<D) gain[t*D+row] = g;
+        #pragma unroll
+        for (int j=0; j<4; ++j)
+            p[j] = (p[j] - g*q[j*16+lane])/float(rho);
+        __syncthreads();
+    }
+}
+
 // Each block owns one batch element, including the feedback loop.
 __global__ void __launch_bounds__(1024) feedback(
     float* z, const long long* ids, const float* inter, const float* coeff,
@@ -82,12 +111,12 @@ __global__ void __launch_bounds__(1024) feedback(
 
 
 @cache
-def _feedback_kernel(device: torch.device) -> Callable | None:
+def _feedback_kernel(device: torch.device, name: str = "feedback") -> Callable | None:
     if device.type != "cuda" or not hasattr(torch.cuda, "_compile_kernel"):
         return None
     with torch.cuda.device(device):
         try:
-            return torch.cuda._compile_kernel(_CUDA, "feedback")
+            return torch.cuda._compile_kernel(_CUDA, name)
         except (OSError, RuntimeError, ImportError):
             return None
 
@@ -190,6 +219,8 @@ class ChunkedRLS(nn.Module):
             raise ValueError("Invalid weight or momentum decay")
         if not 1 <= chunk_size <= 32 or (rank is not None and rank < 0):
             raise ValueError("Require chunk_size in [1,32] and non-negative rank")
+        self.gamma_w = gamma_w
+        self.gamma_b = gamma_b
         self.eta_w = eta_w
         self.eta_b = eta_b
         self.beta_m = beta_m
@@ -264,6 +295,19 @@ class ChunkedRLS(nn.Module):
         warm = (age.float() / self.warmup).clamp_max_(1).unsqueeze(-1)
         gamma, beta, omega, bias_decay = self._powers.to(h).unbind()
 
+        if (
+            self.chunk_size == 32
+            and d in (0, 32, 64)
+            and z.is_cuda
+            and z.is_contiguous()
+            and vocab <= 16384
+            and self.rho_rls == 1.0
+        ):
+            kernel = _feedback_kernel(z.device, "gains")
+            if kernel is not None and _feedback_kernel(z.device) is not None:
+                self._projected(ids, h, z, warm, weight, bias, momentum, kernel)
+                return
+
         for start in range(0, length, self.chunk_size):
             block = h[:, start : start + self.chunk_size]
             n = block.size(1)
@@ -307,4 +351,76 @@ class ChunkedRLS(nn.Module):
                 if momentum is not None:
                     momentum.mul_(carry[:, -1:] * beta[n]).baddbmm_(
                         grad.mT, gain * beta[n - j - 1, None], alpha=self.eta_w
+                    )
+
+    def _projected(
+        self,
+        ids: Tensor,
+        h: Tensor,
+        z: Tensor,
+        warm: Tensor,
+        weight: Tensor,
+        bias: Tensor,
+        momentum: Tensor | None,
+        kernel: Callable,
+    ) -> None:
+        """Precompute all within-chunk gains before the serial softmax feedback."""
+        b, t, d = h.shape
+        c = self.chunk_size
+        pad = -t % c
+        gains = torch.empty_like(h)
+        if d:
+            kernel(
+                grid=(b, 1, 1),
+                block=(1024, 1, 1),
+                args=[h, ids, gains, t, d, self.rho_rls],
+            )
+        reset = torch.nn.functional.pad(ids == 1, (0, pad)).view(b, -1, c)
+        doc = reset.int().cumsum(-1)
+        same = doc[..., None] == doc[..., None, :]
+        carry = (doc == 0).unsqueeze(-1)
+        tail = same[:, :, -1, :, None]
+        j = torch.arange(c, device=h.device)
+        lag = j[:, None] - j
+        gamma, beta, omega, gb = self._powers.to(h).unbind()
+        coeff = self.eta_b * gb[(lag - 1).clamp_min(0)] * same
+        if d:
+            blocks = torch.nn.functional.pad(h, (0, 0, 0, pad)).view(b, -1, c, d)
+            g = torch.nn.functional.pad(gains, (0, 0, 0, pad)).view_as(blocks)
+            coeff.addcmul_(blocks @ g.mT, self.eta_w * omega[lag.clamp_min(0)] * same)
+            x = blocks * (carry * gamma[:c, None])
+            y = g * (tail * omega[c - j, None])
+            if momentum is not None:
+                xm = blocks * (carry * self.beta_m * omega[:c, None])
+                ym = g * (tail * beta[c - j - 1, None])
+        bias_in = carry * gb[:c, None]
+        bias_out = (tail * gb[c - j - 1, None]).mT
+        for k, start in enumerate(range(0, t, c)):
+            n = min(c, t - start)
+            inter = bias * bias_in[:, k, :n]
+            if d:
+                inter.baddbmm_(x[:, k, :n], weight.mT)
+                if momentum is not None:
+                    inter.baddbmm_(xm[:, k, :n], momentum.mT)
+            grad = _feedback(
+                z, ids, inter, coeff[:, k, :n, :n].contiguous(), warm, start
+            )
+            if start + n == t:
+                return
+            keep = carry[:, k, -1:]
+            bias.mul_(keep).baddbmm_(
+                bias_out[:, k], grad, beta=self.gamma_b**c, alpha=self.eta_b
+            )
+            if d:
+                if momentum is None:
+                    weight.mul_(keep).baddbmm_(
+                        grad.mT, y[:, k], beta=self.gamma_w**c, alpha=self.eta_w
+                    )
+                else:
+                    weight.mul_(self.gamma_w**c).addcmul_(
+                        momentum, self.beta_m * omega[c]
+                    ).mul_(keep)
+                    weight.baddbmm_(grad.mT, y[:, k], alpha=self.eta_w)
+                    momentum.mul_(keep).baddbmm_(
+                        grad.mT, ym[:, k], beta=self.beta_m**c, alpha=self.eta_w
                     )

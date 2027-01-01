@@ -198,3 +198,57 @@ def test_whitened_readout_directions():
     torch.testing.assert_close(w @ cov @ w.T, torch.eye(8))
     energy = (head @ cov @ w.T).square().sum(0)
     assert (energy[:-1] >= energy[1:]).all()
+
+
+@pytest.mark.parametrize("kind", ["gpt2", "llama"])
+def test_standard_readout_capture(kind):
+    from transformers import GPT2Config, GPT2LMHeadModel, LlamaConfig, LlamaForCausalLM
+
+    from phase0.whiten import effective_head
+    from phase0.wrapper import backbone_outputs
+
+    if kind == "gpt2":
+        model = GPT2LMHeadModel(
+            GPT2Config(n_embd=16, n_layer=1, n_head=2, vocab_size=32)
+        )
+    else:
+        model = LlamaForCausalLM(
+            LlamaConfig(
+                hidden_size=16,
+                intermediate_size=32,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                vocab_size=32,
+            )
+        )
+    ids = torch.tensor([[1, 2, 3, 4]])
+    z, h = backbone_outputs(model.eval(), ids)
+    torch.testing.assert_close(z, h @ effective_head(model).T)
+
+
+def test_illegal_only_expert_falls_back_to_neural(model):
+    class EmptySupport(torch.nn.Module):
+        def query_batch(self, ids, p):
+            q = torch.zeros_like(p)
+            q[..., 11] = 1
+            return q
+
+    class DFA(torch.nn.Module):
+        def get_valid_mask(self, ids):
+            return (torch.arange(32) != 11).expand(*ids.shape, 32)
+
+        def apply_mask(self, z, ids):
+            return z.masked_fill(~self.get_valid_mask(ids), -torch.inf)
+
+    from phase0 import SoftBayesMetaMixer
+
+    ids = torch.tensor([[1, 2, 3, 4]])
+    model.dfa = DFA()
+    model.active_docs = []
+    expected = model(ids).logits
+    model.experts.append(EmptySupport())
+    model.mixer = SoftBayesMetaMixer(prior=[0.0, 1.0], eta_sb=0.0)
+    actual = model(ids).logits
+    assert torch.equal(actual, expected)
+    assert torch.isfinite(actual).all() and (actual[..., 11].exp() == 0).all()

@@ -168,3 +168,34 @@ def test_centered_projection_and_bias_decay(rank):
         assert torch.equal(
             chunk, ChunkedRLS(**dict(params, gamma_w=1.0))(ids, h, z, wh, mu)
         )
+
+
+@pytest.mark.skipif(
+    os.getenv("PHASE0_TEST_CUDA") != "1", reason="Run under phase0.runtime"
+)
+@pytest.mark.parametrize("rank,beta", [(0, 0.0), (32, 0.5), (64, 0.0)])
+def test_cuda_projected_reference(rank, beta):
+    torch.manual_seed(149)
+    ids = torch.randint(2, 257, (4, 101), device="cuda")
+    ids[1, [1, 31, 32, 89]] = 1
+    h = torch.randn(4, 101, 96, device="cuda")
+    z = torch.randn(4, 101, 257, device="cuda")
+    w = torch.eye(96, device="cuda")
+    mu = torch.randn(96, device="cuda") * 0.1
+    params = {
+        "rank": rank,
+        "beta_m": beta,
+        "eta_w": 1.4,
+        "gamma_w": 0.985,
+        "gamma_b": 0.997,
+        "lambda_rls": 8.0,
+    }
+    rls = ChunkedRLS(**params).cuda()
+    pred = rls(ids, h, z, w, mu)
+    ref = ChunkedRLS(chunk_size=1, **params).cuda()(ids, h, z, w, mu)
+    torch.testing.assert_close(pred, ref, rtol=0, atol=1e-5)
+    ids[0, 41:] = 1
+    h[0, 41:] = 3.0
+    actual = rls(ids, h, z, w, mu)
+    assert torch.equal(actual[0, :41], pred[0, :41])
+    assert torch.equal(actual[1:], pred[1:])

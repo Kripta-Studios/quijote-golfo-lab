@@ -3,14 +3,49 @@
 import json
 import statistics
 import subprocess
+from collections.abc import Callable
 from time import perf_counter
+from unittest.mock import patch
 
 import torch
 
+from . import chunked_rls
 from .causal_unigram import CausalUnigram
 from .chunked_rls import ChunkedRLS
 from .dev_mirror import OUT
 from .gpu_lock import gpu_lock
+
+
+def profile_feedback(run: Callable[[], torch.Tensor]) -> dict:
+    """Time the serial softmax separately, outside the reported samples."""
+    start, end = (
+        torch.cuda.Event(enable_timing=True),
+        torch.cuda.Event(enable_timing=True),
+    )
+    intervals = []
+    original = chunked_rls._feedback
+
+    def timed(*args: torch.Tensor) -> torch.Tensor:
+        left, right = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        left.record()
+        grad = original(*args)
+        right.record()
+        intervals.append((left, right))
+        return grad
+
+    with patch.object(chunked_rls, "_feedback", timed):
+        start.record()
+        run()
+        end.record()
+        end.synchronize()
+    return {
+        "total_ms": start.elapsed_time(end),
+        "feedback_calls": len(intervals),
+        "feedback_ms": sum(a.elapsed_time(b) for a, b in intervals),
+    }
 
 
 @torch.inference_mode()
@@ -56,6 +91,9 @@ def benchmark() -> dict:
         for record in results.values():
             record["median_ms"] = statistics.median(record["ms"])
         result[label] = results
+    module, args = methods["rank64"]
+    scratch.copy_(logits)
+    result["profile"] = profile_feedback(lambda: module(ids, *args, inplace=True))
     return result
 
 
