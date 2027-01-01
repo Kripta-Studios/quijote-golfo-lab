@@ -24,14 +24,18 @@ def suffix_lengths(ids: Tensor, mask: Tensor | None = None) -> Tensor:
 
 
 class CausalDAWG(nn.Module):
-    def __init__(self, discount: float = 0.75, theta: float = 10.0):
+    def __init__(self, discount: float = 0.75, theta: float = 10.0, min_order: int = 1):
         super().__init__()
         if not (0 <= discount <= 1 and theta > 0):
             raise ValueError("Expected discount in [0,1] and theta > 0")
         self.discount = discount
         self.theta = theta
+        if min_order < 1:
+            raise ValueError("Expected positive suffix length")
+        self.orders = tuple(o for o in (1, 2, 3, 4, 6, 10, 16, 24) if o >= min_order)
 
     @torch.no_grad()
+    @torch.autocast("cuda", enabled=False)
     def forward(
         self, ids: Tensor, base_probs: Tensor, *, inplace: bool = False
     ) -> Tensor:
@@ -61,8 +65,8 @@ class CausalDAWG(nn.Module):
         scale = out.new_ones((batch, size, 1))
         mass = out.new_zeros(lengths.shape)
         counts = torch.empty_like(mass)
-        for order in (0, 1, 2, 3, 5, 8, 14, 24):
-            active = mask if order == 0 else lengths >= order
+        for order in self.orders:
+            active = lengths >= order
             counts.zero_().scatter_add_(2, local, active.float())
             total = counts.sum(-1, keepdim=True).add_(self.theta)
             types = (counts > 0).sum(-1, keepdim=True, dtype=torch.float)

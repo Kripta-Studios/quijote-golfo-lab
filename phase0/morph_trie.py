@@ -45,7 +45,7 @@ def _native() -> ct.CDLL | None:
     lib.morph_free.restype = None
     lib.morph_find.argtypes = [p, ct.c_char_p]
     lib.morph_find.restype = i
-    lib.morph_query.argtypes = [p, i, i, p, p, p, p, p, p]
+    lib.morph_query.argtypes = [p, i, i, p, p, p, p, p, p, ct.c_float]
     lib.morph_query.restype = None
     return lib
 
@@ -159,7 +159,13 @@ class MorphSuffixTrie(CPUIndex):
         return node
 
     def _python_query(
-        self, ids: Rows, tokens: Tensor, mass: Tensor, scale: Tensor, pending: Tensor
+        self,
+        ids: Rows,
+        tokens: Tensor,
+        mass: Tensor,
+        scale: Tensor,
+        pending: Tensor,
+        theta: float,
     ) -> None:
         for row, sequence in enumerate(ids):
             key = b""
@@ -191,10 +197,10 @@ class MorphSuffixTrie(CPUIndex):
                 start, end = self.choice_offsets[node : node + 2].tolist()
                 counts = self.counts[start:end]
                 total, types = int(self.totals[node]), int(self.types[node])
-                denom = float(np.float32(total) + np.float32(types))
+                denom = float(np.float32(total) + np.float32(types) + np.float32(theta))
                 tokens[row, t, : end - start] = self.tokens[start:end]
                 mass[row, t, : end - start] = counts.float() / denom
-                scale[row, t] = (total - int(counts.sum()) + types) / denom
+                scale[row, t] = (total - int(counts.sum()) + types + theta) / denom
 
     @classmethod
     def build_from_tokens(
@@ -261,7 +267,9 @@ class MorphSuffixTrie(CPUIndex):
         """
         return self._query(input_ids)[:3]
 
-    def _query(self, input_ids: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def _query(
+        self, input_ids: Tensor, theta: float = 0.0
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         self._ensure_host()
         ids = _ids(input_ids)
         shape = (*ids.shape, _K)
@@ -271,7 +279,7 @@ class MorphSuffixTrie(CPUIndex):
         pending = torch.zeros(ids.shape, dtype=torch.uint8, device="cpu")
         lib = _native()
         if lib is None:
-            self._python_query(ids, tokens, mass, scale, pending)
+            self._python_query(ids, tokens, mass, scale, pending, theta)
             return tokens, mass, scale, pending
         abc = _pointers(*(getattr(self, name) for name in _ALPHABET))
         lib.morph_query(
@@ -283,14 +291,19 @@ class MorphSuffixTrie(CPUIndex):
             host_ptr(mass),
             host_ptr(scale),
             host_ptr(pending),
+            theta,
         )
         return tokens, mass, scale, pending
 
-    def query_batch(self, input_ids: Tensor, base_probs: Tensor) -> Tensor:
+    def query_batch(
+        self, input_ids: Tensor, base_probs: Tensor, *, theta_morph: float = 0.0
+    ) -> Tensor:
         """Return next-token probabilities [B,T,V] in FP32 on the neural device."""
+        if not 0 <= theta_morph <= np.finfo(np.float32).max:
+            raise ValueError("Invalid morphology smoothing")
         if base_probs.shape != (*input_ids.shape, VOCAB_SIZE):
             raise ValueError("Expected aligned probabilities [B,T,16384]")
-        tokens, mass, scale, pending = self._query(input_ids)
+        tokens, mass, scale, pending = self._query(input_ids, theta_morph)
         device = base_probs.device
         p = base_probs.float().reshape(-1, VOCAB_SIZE)
         tokens = tokens.view(-1, _K)

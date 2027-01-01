@@ -117,7 +117,12 @@ class Search:
         return {} if ranges is None else self._frequencies(ranges)[1]
 
     def predict(
-        self, ids: np.ndarray, order: int, discount: float, theta: float
+        self,
+        ids: np.ndarray,
+        order: int,
+        discount: float,
+        theta: float,
+        min_order: int = 1,
     ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor]:
         offsets = [0]
         columns = []
@@ -138,7 +143,7 @@ class Search:
                 scale = 1.0
                 mass: dict[int, float] = {}
                 previous = None
-                for ranges in reversed(contexts):
+                for ranges in reversed(contexts[min_order - 1 :]):
                     if previous != ranges:
                         total, hits = self._frequencies(ranges)
                         previous = ranges

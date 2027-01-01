@@ -27,7 +27,7 @@ def trie(ids: list[int], base: torch.Tensor, d: float, theta: float) -> torch.Te
             if key not in node:
                 break
             counts, node = node[key]
-            if m in (0, 1, 2, 3, 5, 8, 14, 24):
+            if m in (1, 2, 3, 4, 6, 10, 16, 24):
                 denom = sum(counts.values()) + theta
                 result[t] *= (theta + d * len(counts)) / denom
                 for word, count in counts.items():
