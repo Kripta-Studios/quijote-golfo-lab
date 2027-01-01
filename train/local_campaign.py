@@ -14,7 +14,7 @@ from train.local_smoke import gate
 ARMS = (
     "p30m_arm0_baseline",
     "p30m_arm1_m0",
-    "p30m_arm2_m1",
+    "p30m_arm2_m1_v2",
     "p30m_arm3_m2",
     "p30m_arm4_m3",
     "p30m_arm5_m4",
@@ -168,6 +168,32 @@ def report(root: Path, smoke: Path) -> None:
             for depth, r in read(base / "s7-flops.json").items()
         ],
         "",
+        "## M1 stability intervention",
+        "",
+        (
+            "The original run skipped steps 384–421 consecutively. Its last saved state was step 337, "
+            "loss 5.979159, one skip. It remains in p30m_arm2_m1 and is excluded from selection. "
+            "M1 restarts at row zero with seed 101 in p30m_arm2_m1_v2. M0 predates the optimizer fixes, "
+            "so G2 measures the combined effect of the optimizer and architecture changes."
+        ),
+        "",
+        (
+            "Ten of 222 SOAP matrices saturated the old condition estimate at 1e12. "
+            "The tied embedding had RMS 7.028 and its normalized AdEMAMix slow component had RMS 26.48 "
+            "and maximum magnitude 1352.63. CPU FP32 probes on training rows 15999 and 18303 gave "
+            "LM-head logit RMS 352.30 and 355.97 versus 0.111 and 0.135 for the bilinear branch. "
+            "Chorus RMS was 0.019–0.023, layer 2 UltraMem output RMS was 1.89–1.90. "
+            "RowAdam rates were 0.0015 for Chorus, 0.002 for keys and 0.004 for values. "
+            "The checkpoint cannot isolate the effect of the later step 382 refresh."
+        ),
+        "",
+        (
+            "From M1 v2 onward all groups clip at 1.0 except the router at 0.5. SOAP uses a trace ridge, "
+            "a variance floor and a per-matrix RMS bound. AdEMAMix bounds slow momentum by recent RMS. "
+            "After two finite skips, further spikes use a 0.25 norm limit and quarter learning rate. "
+            "Nonfinite batches always skip. Step logs retain the recovery flag and pre-clip norms are logged at metric intervals."
+        ),
+        "",
         "## Fixed validation",
         "",
         (
@@ -199,6 +225,10 @@ def report(root: Path, smoke: Path) -> None:
             r["batch"] * 1000 / r["tokens_per_s"] for r in timing
         )
         routed = summary.get("flops_ext_audit_cum", "—")
+        if i == 2:
+            by_step = {r["step"]: r for r in timing}
+            check = by_step[100]["peak_allocated"] - by_step[99]["peak_allocated"]
+            recovery = [r["step"] for r in timing if r.get("emergency")]
         lines.append(
             f"| {NAMES[i]} | {summary['tokens']} | {summary['flops']} | {routed} | {speed:.2f} | {max(r['peak_reserved'] for r in timing) / 1e9:.4f} | {score['weighted']:.7f} | {score['unweighted']:.7f} | {summary['skips']} |"
         )
@@ -209,6 +239,10 @@ def report(root: Path, smoke: Path) -> None:
         scores.append(score)
         metrics.append(log)
     results = decisions(scores, metrics, spike)
+    if len(scores) > 2:
+        results["evidence"].update(
+            m1_step100_peak_increase_bytes=check, m1_emergency_steps=recovery
+        )
     lines += [
         "",
         "Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.",

@@ -18,6 +18,14 @@ CPU preflight used the full-width 1000-token proxies. The streamed forward and b
 | 12 | 74107 | 236052897792 | 236052897792 |
 | 20 | 134064 | 350158184448 | 350158184448 |
 
+## M1 stability intervention
+
+The original run skipped steps 384–421 consecutively. Its last saved state was step 337, loss 5.979159, one skip. It remains in p30m_arm2_m1 and is excluded from selection. M1 restarts at row zero with seed 101 in p30m_arm2_m1_v2. M0 predates the optimizer fixes, so G2 measures the combined effect of the optimizer and architecture changes.
+
+Ten of 222 SOAP matrices saturated the old condition estimate at 1e12. The tied embedding had RMS 7.028 and its normalized AdEMAMix slow component had RMS 26.48 and maximum magnitude 1352.63. CPU FP32 probes on training rows 15999 and 18303 gave LM-head logit RMS 352.30 and 355.97 versus 0.111 and 0.135 for the bilinear branch. Chorus RMS was 0.019–0.023, layer 2 UltraMem output RMS was 1.89–1.90. RowAdam rates were 0.0015 for Chorus, 0.002 for keys and 0.004 for values. The checkpoint cannot isolate the effect of the later step 382 refresh.
+
+From M1 v2 onward all groups clip at 1.0 except the router at 0.5. SOAP uses a trace ridge, a variance floor and a per-matrix RMS bound. AdEMAMix bounds slow momentum by recent RMS. After two finite skips, further spikes use a 0.25 norm limit and quarter learning rate. Nonfinite batches always skip. Step logs retain the recovery flag and pre-clip norms are logged at metric intervals.
+
 ## Fixed validation
 
 Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and EOS. The longest segment labels each row. Language weights are ES 40%, CA/GL/EU 20% each. The proxy statistics use only rows 0–99999. The final stream wraps after 27300 rows.

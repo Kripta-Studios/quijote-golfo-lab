@@ -85,10 +85,14 @@ class FullTwoSidedSOAP(_MixedOptimizer):
         for axis, key in enumerate(("L", "R")):
             if key not in s:
                 continue
-            eig, q = torch.linalg.eigh(s[key])
-            # Report a finite lower bound on condition for singular factors.
-            maximum = eig[-1].clamp_min(1e-30)
-            conds[axis] = maximum / eig[0].clamp_min(maximum * 1e-12)
+            # For a PSD covariance, trace bounds its largest eigenvalue.
+            # A 5 ppm trace ridge caps the ideal condition at 200001 even
+            # for rank-one factors. Keep the EMA free of accumulated ridge.
+            factor = s[key].clone()
+            ridge = (factor.trace() * 5e-6).clamp_min(1e-20)
+            factor.diagonal().add_(ridge)
+            eig, q = torch.linalg.eigh(factor)
+            conds[axis] = eig[-1] / eig[0].clamp_min(1e-30)
             bases[axis] = q
         s["cond"] = torch.stack(list(conds.values())).max()
         if len(bases) == 2 and s["cond"] > 1e5:
@@ -130,12 +134,20 @@ class FullTwoSidedSOAP(_MixedOptimizer):
                 if right is not None:
                     m, g = m @ right, g @ right
                 v = s["v"].lerp_(g.square(), 0.05)
-                update = (m / (1 - 0.9**t)) / ((v / (1 - 0.95**t)).sqrt() + 1e-8)
+                update = (m / (1 - 0.9**t)) / (
+                    (v / (1 - 0.95**t)).clamp_min_(1e-16).sqrt_() + 1e-8
+                )
                 if right is not None:
                     update = update @ right.T
                 if left is not None:
                     update = left @ update
-                _cautious_update(p, update, group)
+                # Bound the entire delta, including cautious decay, in the
+                # original coordinates after transporting the variance.
+                update.add_(
+                    torch.where(p * update > 0, p, 0), alpha=group["weight_decay"]
+                )
+                rms = update.norm() / math.sqrt(update.numel())
+                p.add_(update.div_(rms.clamp_min(1.0)), alpha=-group["lr"])
         if conds:
             self.soap_cond = torch.stack(conds).max()
 
@@ -280,11 +292,13 @@ class SafeDenseAdEMAMix(_MixedOptimizer):
                 m = s["m"].lerp_(g, 0.1)
                 slow = s["slow"].lerp_(g, 1 - beta3)
                 v = s["v"].lerp_(g.square(), 0.05)
-                numerator = m / (1 - 0.9**t) + group["alpha"] * f * slow
+                # A stale slow moment can outlive the fast second moment
+                # by hundreds of steps, especially on rare embedding rows.
+                denom = (v / (1 - 0.95**t)).sqrt_().add_(1e-8)
+                bounded = slow.clamp(min=-denom, max=denom)
+                numerator = m / (1 - 0.9**t) + group["alpha"] * f * bounded
                 p.mul_(1 - group["lr"] * group["weight_decay"])
-                p.addcdiv_(
-                    numerator, (v / (1 - 0.95**t)).sqrt() + 1e-8, value=-group["lr"]
-                )
+                p.addcdiv_(numerator, denom, value=-group["lr"])
 
 
 def _sr_bf16(x: Tensor) -> Tensor:

@@ -30,7 +30,7 @@ function Save-CampaignReport([string]$Milestone) {
 
 # The Python entrypoints own the lock. Never hold it while waiting for another process.
 Save-CampaignReport 'G0 smoke gate'
-$Arms = @('p30m_arm0_baseline','p30m_arm1_m0','p30m_arm2_m1','p30m_arm3_m2',
+$Arms = @('p30m_arm0_baseline','p30m_arm1_m0','p30m_arm2_m1_v2','p30m_arm3_m2',
           'p30m_arm4_m3','p30m_arm5_m4','p50m_win_ep2')
 for ($i = 0; $i -lt $Arms.Count; $i++) {
     $Out = Join-Path $Train $Arms[$i]
@@ -64,6 +64,13 @@ for ($i = 0; $i -lt $Arms.Count; $i++) {
         }
     }
     Save-CampaignReport "arm $i validation and paired bootstrap"
+    if ($i -eq 2) {
+        $Report = Get-Content -Raw -LiteralPath "$Train\session7.json" | ConvertFrom-Json
+        $Summary = Get-Content -Raw -LiteralPath "$Out\resumen.json" | ConvertFrom-Json
+        if (-not $Report.gates.G2 -or $Summary.skips -gt 2 -or $Summary.nonfinite -ne 0) {
+            throw 'M1 failed G2 or stability criteria. Later arms remain paused.'
+        }
+    }
 }
 Invoke-LabModule train.local_campaign --smoke $Smoke --official
 Save-CampaignReport 'final read-only verification and official score'

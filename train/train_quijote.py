@@ -85,18 +85,62 @@ class SpikeGuard:
     mean: float = 0.0
     variance: float = 0.0
     count: int = 0
+    consecutive: int = 0
+    finite_skips: int = 0
+    emergency: bool = False
 
     def accept(self, loss: float, finite: bool) -> bool:
+        self.emergency = False
         if not finite or not math.isfinite(loss):
+            self.consecutive = 0
             return False
         delta = loss - self.mean
         if self.count >= 20 and delta > 4 * math.sqrt(self.variance):
-            return False
-        rate = max(0.02, 1 / (self.count + 1))
+            # After two rejected batches in this run, use emergency
+            # updates even for isolated finite spikes. Never spend the
+            # finite-skip allowance on a nonfinite step.
+            if self.consecutive < 2 and self.finite_skips < 2:
+                self.finite_skips += 1
+                self.consecutive += 1
+                return False
+            self.emergency = True
+        self.consecutive = 0
+        # After a persistent level shift, 8% gives the next equal observation
+        # a standardized residual of at most sqrt(.92/.08), below four.
+        rate = 0.08 if self.emergency else max(0.02, 1 / (self.count + 1))
         self.variance = (1 - rate) * (self.variance + rate * delta**2)
         self.mean += rate * delta
         self.count += 1
         return True
+
+
+@contextmanager
+def clipped_step(
+    opts: dict[str, torch.optim.Optimizer], norms: dict[str, Tensor], emergency: bool
+) -> Iterator[None]:
+    rates = (
+        [(group, group["lr"]) for opt in opts.values() for group in opt.param_groups]
+        if emergency
+        else []
+    )
+    try:
+        for group, rate in rates:
+            group["lr"] = rate * 0.25
+        for name, opt in opts.items():
+            limit = 0.25 if emergency else 0.5 if name == "router" else 1.0
+            params = gradients(opt)
+            if any(p.grad.is_sparse for p in params):
+                # Native clip_grad_norm_ lacks COO support. Use the same
+                # coefficient with the coalesced, FP32 pre-clip norm.
+                scale = (limit / (norms[name] + 1e-6)).clamp(max=1.0)
+                for p in params:
+                    p.grad.mul_(scale)
+            else:
+                torch.nn.utils.clip_grad_norm_(params, limit, error_if_nonfinite=True)
+        yield
+    finally:
+        for group, rate in rates:
+            group["lr"] = rate
 
 
 class Objectives(nn.Module):
@@ -604,15 +648,14 @@ class Trainer:
         ok = self.guard.accept(loss, finite)
         relative = {}
         if ok:
-            if "router" in self.opts:
-                torch.nn.utils.clip_grad_norm_(gradients(self.opts["router"]), 0.5)
-            for name, opt in self.opts.items():
-                ids = (
-                    {k: torch.cat(v) for k, v in touched.items()}
-                    if name == "rowadam"
-                    else None
-                )
-                relative[name] = step_optimizer(opt, ids, log)
+            with clipped_step(self.opts, norms, self.guard.emergency):
+                for name, opt in self.opts.items():
+                    ids = (
+                        {k: torch.cat(v) for k, v in touched.items()}
+                        if name == "rowadam"
+                        else None
+                    )
+                    relative[name] = step_optimizer(opt, ids, log)
             if self.net.cpl is not None:
                 self.net.cpl.update_ema(u)
             _balance(snis, u, selected)
@@ -683,6 +726,13 @@ class Trainer:
                     {
                         "step": self.index,
                         "loss": self.history[-1],
+                        "emergency": self.guard.emergency,
+                        "measured_flops": self.measured,
+                        "soap_cond": float(self.opts["soap"].soap_cond)
+                        if "soap" in self.opts
+                        else None,
+                        "consecutive": self.guard.consecutive,
+                        "lr_multiplier": 0.25 if self.guard.emergency else 1.0,
                         "rows": rows,
                         "batch": step.size,
                         "tokens_per_s": step.size
@@ -737,7 +787,8 @@ class Trainer:
                             }
                         ),
                         skipped_steps=self.skipped_steps,
-                        lr_scale=self.schedule.lr_scale(step.u),
+                        lr_scale=self.schedule.lr_scale(step.u)
+                        * (0.25 if self.guard.emergency else 1.0),
                     ),
                 )
                 self.dashboard.reset()
