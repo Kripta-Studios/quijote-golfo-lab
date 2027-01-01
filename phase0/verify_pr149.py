@@ -9,8 +9,6 @@ import torch
 from torch import Tensor
 from transformers import AutoModelForCausalLM, PreTrainedModel
 
-from .runtime import gpu_lock
-
 
 def perturbations(vocab: int, length: int) -> tuple[Tensor, Tensor, Tensor]:
     # cervanteslabs/parametro-golfo PR 149, verificar.py at b04f0e868b8c.
@@ -47,6 +45,8 @@ def verify(
     future_diff = (a[:cut] - predict(future)[:cut]).abs().max().item()
     leak = (a - predict(base)).abs().max().item()
     batch = (a - predict(neighbor)).abs().max().item()
+    neighbor[1, cut] = 1
+    batch_eos = (a - predict(neighbor)).abs().max().item()
     before = base.clone()
     before[0, cut] = 1
     changed = before.clone()
@@ -58,15 +58,17 @@ def verify(
     predict(utf)
     result = {
         "future_diff": future_diff,
-        "batch_diff": batch,
+        "batch_diff": max(batch, batch_eos),
+        "batch_eos_diff": batch_eos,
+        "eos_reset": reset,
+        "state_leak": leak,
         "state_leak_diff": leak,
         "eos_reset_diff": reset,
         "logsumexp_err": max(errors),
         "finite": True,
     }
     passed = (
-        future_diff < 1e-6
-        and batch < 1e-5
+        future_diff == batch == batch_eos == 0.0
         and reset == leak == 0.0
         and max(errors) < 1e-5
     )
@@ -93,12 +95,15 @@ def verify(
             del y
         result["seconds_b16"] = timings
         result["ratio"] = result["peak_unique_bytes"] / result["peak_zeros_bytes"]
+        result["vram_ratio"] = result["ratio"]
         passed &= result["ratio"] <= 1.05
     result["passed"] = passed
     return result
 
 
 if __name__ == "__main__":
+    from .runtime import gpu_lock
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)

@@ -31,7 +31,7 @@ __global__ void newton(
         if (t + 1 == T) break;
         float a = 0, b = 0, c = 0;
         for (int i = tid; i < V; i += blockDim.x) {
-            const float z = fmaxf(logits[row * V + i] - maxima[row], -1e15f);
+            const float z = fmaxf(logits[row * V + i] - maxima[row], -1e4f);
             const float p = expf(beta * z);
             a += p;
             b += p * z;
@@ -51,7 +51,7 @@ __global__ void newton(
         c = sum_warp(lane < blockDim.x / 32 ? partial[2][lane] : 0);
         __syncthreads();
         const float mean = b / a;
-        const float target = fmaxf(observed[blockIdx.x * (T-1) + t] - maxima[row], -1e15f);
+        const float target = fmaxf(observed[blockIdx.x * (T-1) + t] - maxima[row], -1e4f);
         const float grad = mean - target + float(penalty) * (beta - float(prior));
         h = float(forget) * h + fmaxf(0, c / a - mean * mean);
         beta = fminf(2, fmaxf(0.5f, beta - grad / (h + float(damping))));
@@ -89,7 +89,11 @@ def _kernel(device: torch.device, name: str) -> Callable | None:
     with torch.cuda.device(device):
         try:
             return torch.cuda._compile_kernel(_CUDA, name)
-        except OSError:  # CUDA runtime without NVRTC or toolkit headers.
+        except (
+            OSError,
+            RuntimeError,
+            ImportError,
+        ):  # CUDA runtime without NVRTC or toolkit headers.
             return None
 
 
@@ -162,14 +166,14 @@ class SoftBayesMetaMixer(nn.Module):
         for t in range(steps):
             z = logits[:, t].float()
             peak = z.amax(-1, keepdim=True)
-            z = (z - peak).clamp_min_(-1e15)
+            z = (z - peak).clamp_min_(-1e4)
             p = (z * beta).softmax(-1)
             probs[:, t] = p
             if t + 1 == steps:
                 break
             mean = (z * p).sum(-1, keepdim=True)
             variance = ((z - mean).square_() * p).sum(-1, keepdim=True)
-            y = (target[:, t] - peak).clamp_min_(-1e15)
+            y = (target[:, t] - peak).clamp_min_(-1e4)
             grad = mean - y + self.lambda_beta * (beta - self.beta0)
             h = self.gamma_beta * h + variance
             beta = (beta - grad / (h + self.h0)).clamp_(0.5, 2)
@@ -228,7 +232,7 @@ class SoftBayesMetaMixer(nn.Module):
         return history
 
     @torch.no_grad()
-    def forward(
+    def mix(
         self, ids: Tensor, neural_probs: Tensor, experts: Sequence[Tensor] = ()
     ) -> Tensor:
         """Mix FP32 probabilities without materializing a [B,T,V,M] tensor."""
@@ -241,7 +245,17 @@ class SoftBayesMetaMixer(nn.Module):
         result = weights[..., :1] * neural_probs
         for i, expert in enumerate(experts, start=1):
             result.addcmul_(expert, weights[..., i : i + 1])
-        result.clamp_min_(torch.finfo(torch.float32).tiny).log_()
-        for block in result.split(64, dim=1):
-            block.sub_(block.logsumexp(-1, keepdim=True))
         return result
+
+    @torch.no_grad()
+    def forward(
+        self, ids: Tensor, neural_probs: Tensor, experts: Sequence[Tensor] = ()
+    ) -> Tensor:
+        return finite_log_probs(self.mix(ids, neural_probs, experts))
+
+
+def finite_log_probs(result: Tensor) -> Tensor:
+    result.clamp_min_(torch.finfo(torch.float32).tiny).log_()
+    for block in result.split(64, dim=1):
+        block.sub_(block.logsumexp(-1, keepdim=True))
+    return result

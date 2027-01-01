@@ -77,3 +77,124 @@ def test_alias_hidden_dimension(tmp_path):
     restored = AutoModelForCausalLM.from_pretrained(tmp_path, trust_remote_code=True)
     ids = torch.tensor([[1, 2, 3, 4]])
     torch.testing.assert_close(restored(ids).logits, model(ids).logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["hf", "quijote"])
+def test_isolated_unified_roundtrip(kind, tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from phase0 import (
+        BPEProductDFA,
+        CanonicalFMIndex,
+        MorphSuffixTrie,
+        WaveletFMIndex,
+        verify_pr149,
+    )
+    from phase0.corpus import TOKENIZER
+    from phase0.whiten import effective_head, fit_projection
+    from phase0.wrapper import backbone_outputs
+    from quijote_x import QuijoteXConfig, QuijoteXForCausalLM
+
+    torch.manual_seed(149)
+    if kind == "hf":
+        model = GPTNeoXForCausalLM(
+            GPTNeoXConfig(
+                vocab_size=16384,
+                hidden_size=16,
+                num_attention_heads=2,
+                num_hidden_layers=1,
+                intermediate_size=32,
+                rotary_pct=1.0,
+            )
+        )
+    else:
+        model = QuijoteXForCausalLM(
+            QuijoteXConfig.tiny_smoke(vocab_size=16384, use_chorus=False)
+        )
+    model.eval()
+    ids = torch.tensor([[1, 66, 67, 68, 66, 67, 68, 69, 66, 67]] * 2)
+    _, h = backbone_outputs(model, ids)
+    whit = fit_projection(iter([h]), effective_head(model))
+    dfa = BPEProductDFA.from_tokenizer_json(TOKENIZER)
+    store = {
+        "short": WaveletFMIndex.build_from_tokens(ids),
+        "canon": CanonicalFMIndex.build_from_tokens(ids),
+        "morph": MorphSuffixTrie.build_from_tokens(ids, min_count=1),
+    }
+    specs = [
+        {"name": "short", "type": "wavelet_fm", "kwargs": {"max_order": 7}},
+        {
+            "name": "long",
+            "type": "wavelet_fm",
+            "share_from": "short",
+            "kwargs": {"min_order": 3},
+        },
+        {"name": "canon", "type": "canonical_fm"},
+        {"name": "morph", "type": "morph_trie"},
+    ]
+    wrapper = Phase0CausalLMWrapper.wrap(
+        model,
+        params={"mixer": {"prior": [1] * 8}},
+        dfa=dfa,
+        index_store=store,
+        index_experts=specs,
+        whiten_tensors=whit,
+    )
+    assert len(wrapper.index_store) == 3
+    expected = wrapper(ids).logits
+    assert torch.isfinite(expected).all()
+    assert expected.logsumexp(-1).abs().max() < 1e-5
+    assert (expected.exp()[~dfa.get_valid_mask(ids)] == 0).all()
+    folder = wrapper.export_checkpoint(tmp_path / "ck_100")
+    assert all(
+        f.name == "config.json" or f.match("*.safetensors*") or f.match("*.py")
+        for f in folder.iterdir()
+    )
+    assert "_EMBEDDED[" in (folder / "_native.py").read_text(encoding="utf-8")
+    code = """
+import sys,runpy,torch,importlib.util
+from transformers import AutoModelForCausalLM
+assert importlib.util.find_spec("phase0") is None
+model,info=AutoModelForCausalLM.from_pretrained("ck_100",device_map={"":"cpu"},trust_remote_code=True,local_files_only=True,output_loading_info=True)
+assert not any(info.values()),info
+assert len(model.index_store)==3
+ids=torch.tensor([[1,66,67,68,66,67,68,69,66,67]]*2)
+torch.save(model(ids).logits,"actual.pt")
+verify=runpy.run_path(sys.argv[1])["verify"]
+report=verify(model,16,False)
+assert report["passed"],report
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", code, str(Path(verify_pr149.__file__).resolve())],
+        cwd=tmp_path,
+        check=True,
+        env={
+            **os.environ,
+            "HF_MODULES_CACHE": str(tmp_path / "hf_cache"),
+            "HF_HUB_OFFLINE": "1",
+        },
+    )
+    torch.testing.assert_close(
+        expected,
+        torch.load(tmp_path / "actual.pt", weights_only=True),
+        rtol=0,
+        atol=1e-5 if kind == "quijote" else 0,
+    )
+
+
+def test_whitened_readout_directions():
+    from phase0.whiten import fit_projection
+
+    x = torch.randn(32, 8)
+    head = torch.randn(40, 8)
+    fitted = fit_projection(iter(x.chunk(2)), head)
+    cov = torch.cov(x.T, correction=0)
+    cov.diagonal().add_(0.01 * cov.trace() / 8)
+    torch.testing.assert_close(fitted["mu"], x.mean(0))
+    w = fitted["W_rls"]
+    torch.testing.assert_close(w @ cov @ w.T, torch.eye(8))
+    energy = (head @ cov @ w.T).square().sum(0)
+    assert (energy[:-1] >= energy[1:]).all()

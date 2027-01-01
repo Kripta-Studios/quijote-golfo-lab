@@ -1,7 +1,9 @@
 """One causal readout per window, with document boundaries enforced at the backbone."""
 
+import shutil
 from contextlib import nullcontext
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
@@ -15,10 +17,30 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.modeling_outputs import CausalLMOutput
 
 from .causal_dawg import CausalDAWG
+from .causal_unigram import CausalUnigram
 from .chunked_rls import ChunkedRLS
-from .meta_mixer import SoftBayesMetaMixer
+from .meta_mixer import SoftBayesMetaMixer, finite_log_probs
 from .neural_cache import NeuralCache
 from .picaro import OrderedCopyMass, pack_experts
+
+# Transformers copies only direct imports into a local dynamic module cache.
+if TYPE_CHECKING:
+    from ._buffers import CPUIndex  # noqa: F401
+    from ._cuda import apply_mask  # noqa: F401
+    from ._fm_fallback import Search  # noqa: F401
+    from ._native import library  # noqa: F401
+    from .corpus import VOCAB_SIZE  # noqa: F401
+
+
+def index_types() -> dict[str, type[nn.Module]]:
+    from .fm_index import CanonicalFMIndex, WaveletFMIndex
+    from .morph_trie import MorphSuffixTrie
+
+    return {
+        "wavelet_fm": WaveletFMIndex,
+        "canonical_fm": CanonicalFMIndex,
+        "morph_trie": MorphSuffixTrie,
+    }
 
 
 class Phase0Config(PretrainedConfig):
@@ -30,11 +52,26 @@ class Phase0Config(PretrainedConfig):
         backbone: dict | None = None,
         stage: int = 8,
         params: dict | None = None,
+        use_dfa: bool = False,
+        index_experts: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
-        if stage not in (0, 5, 6, 7, 8):
-            raise ValueError("Expected stage 0, 5, 6, 7 or 8")
+        if stage not in range(9):
+            raise ValueError("Expected stage in 0..8")
+        self.use_dfa = use_dfa
+        self.index_experts = index_experts or []
+        owners = {}
+        for spec in self.index_experts:
+            name = spec["name"]
+            source = spec.get("share_from")
+            if (
+                name in owners
+                or spec["type"] not in index_types()
+                or (source and owners.get(source) != spec["type"])
+            ):
+                raise ValueError("Invalid index name, type or shared owner")
+            owners[name] = spec["type"]
         self.backbone = backbone or {}
         self.stage = stage
         self.params = params or {}
@@ -73,25 +110,129 @@ class Phase0CausalLMWrapper(PreTrainedModel):
     base_model_prefix = "backbone"
 
     @classmethod
-    def wrap(cls, model: PreTrainedModel, stage: int = 8, params: dict | None = None):
+    def wrap(
+        cls,
+        model: PreTrainedModel,
+        stage: int = 8,
+        params: dict | None = None,
+        *,
+        dfa: nn.Module | None = None,
+        index_store: dict[str, nn.Module] | nn.ModuleDict | None = None,
+        index_experts: list[dict[str, Any]] | None = None,
+        whiten_tensors: dict[str, Tensor] | None = None,
+    ) -> Self:
         data = model.config.to_dict()
         data.pop("_name_or_path", None)
-        cfg = Phase0Config(data, stage, params, hidden_size=model.config.hidden_size)
+        if data["model_type"] == "quijote_x":
+            data["auto_map"] = {
+                "AutoConfig": "config.QuijoteXConfig",
+                "AutoModelForCausalLM": "modeling_quijote_x.QuijoteXForCausalLM",
+            }
+        if index_store and index_experts is None:
+            kinds = {kind: name for name, kind in index_types().items()}
+            index_experts = [
+                {"name": k, "type": kinds[type(v)], "kwargs": {}}
+                for k, v in index_store.items()
+            ]
+        cfg = Phase0Config(
+            data,
+            stage,
+            params,
+            use_dfa=dfa is not None,
+            index_experts=index_experts,
+            hidden_size=model.config.hidden_size,
+        )
         wrapper = cls(cfg, model)
-        wrapper.mu = wrapper.mu.to(model.device)
-        wrapper.W_wh = wrapper.W_wh.to(model.device)
-        return wrapper
+        if dfa is not None:
+            wrapper.dfa = dfa
+        for key in wrapper.index_store:
+            if not index_store or not isinstance(
+                index_store[key], type(wrapper.index_store[key])
+            ):
+                raise ValueError(f"Missing or incompatible physical index {key}")
+            wrapper.index_store[key] = index_store[key]
+        if whiten_tensors is not None:
+            for name in ("mu", "W_wh", "W_rls"):
+                getattr(wrapper, name).copy_(whiten_tensors[name])
+        return wrapper.to(model.device).eval()
 
     @classmethod
-    def from_pretrained(cls, *args: Any, **kwargs: Any):
+    def from_pretrained(cls, pretrained_model_name_or_path, *args: Any, **kwargs: Any):
         config = kwargs.get("config")
-        if config and config.backbone["model_type"] == "picaro_v6_phrase":
-            # HFLM requests a single-device load. Pícaro looks up br_index via NumPy.
-            device_map = kwargs.get("device_map")
-            if isinstance(device_map, dict) and list(device_map) == [""]:
-                kwargs.pop("device_map")
-                return super().from_pretrained(*args, **kwargs).to(device_map[""])
-        return super().from_pretrained(*args, **kwargs)
+        if config is None:
+            load = {
+                k: kwargs[k]
+                for k in (
+                    "local_files_only",
+                    "revision",
+                    "cache_dir",
+                    "subfolder",
+                    "token",
+                )
+                if k in kwargs
+            }
+            config = Phase0Config.from_pretrained(pretrained_model_name_or_path, **load)
+            kwargs["config"] = config
+        device = None
+        if (
+            config.index_experts
+            or config.backbone.get("model_type") == "picaro_v6_phrase"
+        ):
+            device = kwargs.pop("device_map", None)
+            if isinstance(device, dict):
+                if set(device) != {""}:
+                    raise ValueError("Host indexes require a single execution device")
+                device = device[""]
+            if device == "auto":
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+        result = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        if device is not None:
+            (result[0] if isinstance(result, tuple) else result).to(device)
+        return result
+
+    def export_checkpoint(
+        self,
+        dest: str | Path,
+        backbone_source_dir: str | Path | None = None,
+        tokenizer_source_dir: str | Path | None = None,
+    ) -> Path:
+        from .export import export_runtime
+
+        dest = Path(dest)
+        super().save_pretrained(dest)
+        runtime = Path(__file__).parent
+        for name in (
+            "wrapper",
+            "causal_dawg",
+            "causal_unigram",
+            "neural_cache",
+            "chunked_rls",
+            "meta_mixer",
+            "picaro",
+            "position",
+        ):
+            shutil.copyfile(runtime / f"{name}.py", dest / f"{name}.py")
+        if (
+            self.config.backbone["model_type"] == "quijote_x"
+            and backbone_source_dir is None
+        ):
+            backbone_source_dir = runtime.parent / "quijote_x"
+        if backbone_source_dir:
+            for path in Path(backbone_source_dir).glob("*.py"):
+                if path.name != "__init__.py":
+                    shutil.copyfile(path, dest / path.name)
+        if tokenizer_source_dir:
+            for name in (
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+            ):
+                path = Path(tokenizer_source_dir) / name
+                if path.exists():
+                    shutil.copyfile(path, dest / name)
+        if self.config.use_dfa or self.config.index_experts:
+            export_runtime(dest)
+        return dest
 
     def _apply(self, fn, recurse: bool = True):
         if self.config.backbone["model_type"] != "picaro_v6_phrase":
@@ -122,37 +263,94 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         if model.config.model_type == "picaro_v6_phrase":
             pack_experts(model)
         params = config.params
-        self.dawg = CausalDAWG(**params.get("dawg", {}))
-        self.cache = NeuralCache(**params.get("cache", {}))
+        self.use_rls = params.get("use_rls", config.stage in (2, 3, 4, 7, 8))
+        self.use_newton = params.get("use_newton", config.stage in (3, 4, 8))
         self.rls = ChunkedRLS(**params.get("rls", {}))
+        self.dawg = CausalDAWG(**params.get("dawg", {}))
+        self.unigram = CausalUnigram(**params.get("unigram", {}))
+        self.cache = NeuralCache(**params.get("cache", {}))
+        self.dfa = None
+        if config.use_dfa:
+            from .bpe_product_dfa import BPEProductDFA
+
+            self.dfa = BPEProductDFA()
+        self.index_store = nn.ModuleDict()
+        self.experts = nn.ModuleList()
+        self.active_indexes = []
+        docs = [] if config.stage < 5 else ["dawg"]
+        if config.stage >= 6:
+            if config.index_experts or "unigram" in params:
+                docs.append("unigram")
+            docs.append("cache")
+        docs = params.get("doc_experts", docs)
         mixer = params.get("mixer", {}).copy()
         if config.stage < 8:
             mixer.update(eta_sb=0.0, alpha_fs=0.0)
+        n = 1 + len(config.index_experts) + len(docs)
+        prior = mixer.get("prior", [1.0] * n)
+        if len(prior) != n or n > 8 or any(w < 0 for w in prior):
+            raise ValueError("Expected one nonnegative weight per expert, neural first")
+        for i, spec in enumerate(config.index_experts, 1):
+            if prior[i] == 0:
+                continue
+            key = spec.get("share_from") or spec["name"]
+            if key not in self.index_store:
+                self.index_store[key] = index_types()[spec["type"]]()
+            self.active_indexes.append((key, spec.get("kwargs", {})))
+        self.active_docs = [
+            name
+            for name, w in zip(
+                docs, prior[1 + len(config.index_experts) :], strict=True
+            )
+            if w
+        ]
+        if "prior" in mixer:
+            mixer["prior"] = [prior[0], *(w for w in prior[1:] if w)]
         self.mixer = SoftBayesMetaMixer(**mixer)
-        if model.config.model_type == "picaro_v6_phrase":
-            # Share the immutable checkpoint across stages. Priors live in config.
-            self.mixer._non_persistent_buffers_set.add("prior")
-        self.register_buffer("mu", torch.zeros(config.hidden_size))
-        self.register_buffer("W_wh", torch.eye(config.hidden_size))
-        self.experts = nn.ModuleList()
-        self.dfa: nn.Module | None = None
+        self.mixer._non_persistent_buffers_set.add("prior")
+        d = config.hidden_size
+        self.register_buffer("mu", torch.zeros(d))
+        self.register_buffer("W_wh", torch.eye(d))
+        self.register_buffer("W_rls", torch.eye(min(128, d), d))
 
     def _window(self, ids: Tensor) -> Tensor:
         z, hidden = backbone_outputs(self.backbone, ids)
-        if self.config.stage == 0:
-            return z
         if self.dfa is not None:
             z = self.dfa.apply_mask(z, ids)
-        if self.config.stage >= 7:
-            z = self.rls(ids, hidden, z, self.W_wh, inplace=True)
-        p = self.mixer.temperature(ids, z) if self.config.stage == 8 else z.softmax(-1)
-        experts = [expert.query_batch(ids, p) for expert in self.experts]
-        experts.append(self.dawg(ids, p))
-        if self.config.stage >= 6:
-            experts.append(self.cache(ids, hidden, p, self.mu, self.W_wh))
+        if self.use_rls:
+            z = self.rls(ids, hidden, z, self.W_rls, self.mu, inplace=True)
+        p = self.mixer.temperature(ids, z) if self.use_newton else z.softmax(-1)
+        del z
+        experts = [
+            self.index_store[k].query_batch(ids, p, **kw)
+            for k, kw in self.active_indexes
+        ]
+        experts.extend(expert.query_batch(ids, p) for expert in self.experts)
+        for name in self.active_docs:
+            if name == "cache":
+                experts.append(self.cache(ids, hidden, p, self.mu, self.W_wh))
+            elif name in ("dawg", "unigram"):
+                experts.append(getattr(self, name)(ids, p))
+            else:
+                raise ValueError(f"Unknown document expert {name}")
+        result = self.mixer.mix(ids, p, experts) if experts else p
+        del experts
+        valid = None
         if self.dfa is not None:
-            experts = [self.dfa.apply_mask(q.log(), ids).exp() for q in experts]
-        return self.mixer(ids, p, experts)
+            valid = (
+                self.dfa.get_valid_mask(ids)
+                if hasattr(self.dfa, "get_valid_mask")
+                else p > 0
+            )
+            result.mul_(valid)
+            if result is not p:
+                for q, base in zip(result.split(64, 1), p.split(64, 1), strict=True):
+                    torch.where(q.sum(-1, keepdim=True) > 0, q, base, out=q)
+        finite_log_probs(result)
+        if valid is not None:
+            # exp(log(tiny)) is positive. Underflow illegal entries exactly in FP32.
+            result.masked_fill_(~valid, -1e4)
+        return result
 
     @torch.no_grad()
     def forward(

@@ -137,9 +137,7 @@ def test_bias_only_soft_clamp_and_fp32():
     model = ChunkedRLS(eta_b=1e5, rank=0)
     out = model(ids, h.half(), z.half(), whitening)
     assert out.dtype == torch.float32
-    assert torch.allclose(
-        out[4, 1, 0] - z.half().float()[4, 1, 0], torch.tensor(6 / 48)
-    )
+    assert torch.allclose(out[4, 1, 0] - z.half().float()[4, 1, 0], torch.tensor(6.0))
     assert (out - z.half().float()).abs().max() <= 6.000001
 
 
@@ -151,3 +149,22 @@ def test_unstable_precision_is_not_silently_returned():
     with pytest.raises(torch.linalg.LinAlgError):
         ChunkedRLS(rho_rls=0.75)(x, h, z, torch.eye(16))
     assert torch.isfinite(ChunkedRLS()(x, h, z, torch.eye(16))).all()
+
+
+@pytest.mark.parametrize("rank", [0, 8])
+def test_centered_projection_and_bias_decay(rank):
+    ids, h, z, wh = _sample()
+    mu = h.mean((0, 1))
+    params = {"rank": rank, "gamma_w": 0.87, "gamma_b": 0.99, "beta_m": 0.0}
+    chunk = ChunkedRLS(**params)(ids, h, z, wh, mu)
+    ref = ChunkedRLS(**params, chunk_size=1)(ids, h - mu, z, wh[:rank])
+    torch.testing.assert_close(chunk, ref, rtol=0, atol=1e-5)
+    assert not torch.equal(
+        chunk, ChunkedRLS(**dict(params, gamma_b=0.8))(ids, h, z, wh, mu)
+    )
+    if rank:
+        assert not torch.equal(chunk, ChunkedRLS(**params)(ids, h, z, wh))
+    else:
+        assert torch.equal(
+            chunk, ChunkedRLS(**dict(params, gamma_w=1.0))(ids, h, z, wh, mu)
+        )

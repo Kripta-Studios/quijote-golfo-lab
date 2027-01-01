@@ -88,7 +88,7 @@ def _feedback_kernel(device: torch.device) -> Callable | None:
     with torch.cuda.device(device):
         try:
             return torch.cuda._compile_kernel(_CUDA, "feedback")
-        except OSError:
+        except (OSError, RuntimeError, ImportError):
             return None
 
 
@@ -146,7 +146,11 @@ def _gains(
     age = same_doc.tril().sum(-1, dtype=torch.float32)
     decay = rho**age
     gram.diagonal(dim1=-2, dim2=-1).add_(decay)
-    factor = torch.linalg.cholesky(gram)
+    factor = (
+        torch.linalg.cholesky_ex(gram)[0]
+        if gram.is_cuda
+        else torch.linalg.cholesky(gram)
+    )
     y = torch.linalg.solve_triangular(factor, u, upper=False)
     # One refinement pass limits FP32 error when momentum accumulates.
     y += torch.linalg.solve_triangular(factor, u - factor @ y, upper=False)
@@ -161,8 +165,7 @@ def _gains(
 class ChunkedRLS(nn.Module):
     """Add the gated fast-weight and bias deltas to pre-masked logits.
 
-    rank=None uses the full inverse covariance. rank=8 restricts updates
-    to eight whitened coordinates. rank=0 adapts only the bias.
+    Use the leading logit-aligned axes. rank=0 adapts only the bias.
     """
 
     def __init__(
@@ -171,17 +174,19 @@ class ChunkedRLS(nn.Module):
         eta_w: float = 0.2,
         eta_b: float = 0.02,
         gamma_w: float = 0.99,
-        beta_m: float = 0.8,
+        gamma_b: float | None = None,
+        beta_m: float = 0.0,
         lambda_rls: float = 128.0,
         rho_rls: float = 1.0,
-        warmup: int = 48,
-        rank: int | None = None,
+        warmup: int = 1,
+        rank: int | None = 64,
         chunk_size: int = 32,
     ):
         super().__init__()
         if not (0 < rho_rls <= 1 and lambda_rls > 0 and warmup > 0):
             raise ValueError("Require 0 < rho_rls <= 1, positive ridge and warmup")
-        if not (0 < gamma_w <= 1 and 0 <= beta_m <= 1):
+        gamma_b = gamma_w if gamma_b is None else gamma_b
+        if not (0 < gamma_b <= 1 and 0 < gamma_w <= 1 and 0 <= beta_m <= 1):
             raise ValueError("Invalid weight or momentum decay")
         if not 1 <= chunk_size <= 32 or (rank is not None and rank < 0):
             raise ValueError("Require chunk_size in [1,32] and non-negative rank")
@@ -197,7 +202,9 @@ class ChunkedRLS(nn.Module):
         for i in range(chunk_size):
             omega.append(gamma_w * omega[-1] + beta_m**i)
         steps = torch.arange(chunk_size + 1, dtype=torch.float32)
-        powers = torch.stack((gamma_w**steps, beta_m**steps, steps.new_tensor(omega)))
+        powers = torch.stack(
+            (gamma_w**steps, beta_m**steps, steps.new_tensor(omega), gamma_b**steps)
+        )
         self.register_buffer("_powers", powers, persistent=False)
 
     @torch.no_grad()
@@ -206,7 +213,8 @@ class ChunkedRLS(nn.Module):
         ids: Tensor,
         hidden: Tensor,
         logits: Tensor,
-        W_wh: Tensor,
+        W_rls: Tensor,
+        mu: Tensor | None = None,
         *,
         inplace: bool = False,
     ) -> Tensor:
@@ -217,34 +225,28 @@ class ChunkedRLS(nn.Module):
             or logits.ndim != 3
             or ids.shape != hidden.shape[:2]
             or ids.shape != logits.shape[:2]
-            or not ids.device == hidden.device == logits.device == W_wh.device
+            or not ids.device == hidden.device == logits.device == W_rls.device
         ):
             raise ValueError("Expected aligned [B,T] inputs on the same device")
         if inplace and logits.dtype != torch.float32:
             raise ValueError("inplace=True requires FP32 logits")
         out = logits if inplace else logits.to(torch.float32, copy=True)
-        d = hidden.size(-1) if self.rank is None else self.rank
-        if d > hidden.size(-1):
-            raise ValueError("rank exceeds the hidden dimension")
+        d = W_rls.size(0) if self.rank is None else min(self.rank, W_rls.size(0))
         # Reserve 200 MiB for the two V x d readouts. Neither depends on
         # the number of unique tokens observed by the dummy batch.
         batch = min(4, (200 << 20) // max(1, 8 * out.size(-1) * d))
         if not batch:
             raise ValueError("Readout exceeds memory budget. Use rank=8 or rank=0.")
         with torch.autocast(device_type=hidden.device.type, enabled=False):
-            whitening = W_wh.float()
-            if self.rank is None:
-                prior = whitening.T @ whitening / self.lambda_rls
-            else:
-                prior = (
-                    torch.eye(d, device=hidden.device, dtype=torch.float32)
-                    / self.lambda_rls
-                )
+            # Absorb the isotropic prior into the projection. In these coordinates
+            # identity precision is equivalent to P0 = I / lambda_rls.
+            projection = W_rls[:d].float() / self.lambda_rls**0.5
+            prior = torch.eye(d, device=hidden.device, dtype=torch.float32)
+            center = 0.0 if mu is None else mu.float()
             for start in range(0, len(ids), batch):
                 rows = slice(start, start + batch)
                 h = hidden[rows].float()
-                if self.rank is not None:
-                    h = h @ whitening[:d].T
+                h = (h - center) @ projection.T if d else h[..., :0]
                 self._adapt(ids[rows].long().contiguous(), h, out[rows], prior)
         return out
 
@@ -252,7 +254,7 @@ class ChunkedRLS(nn.Module):
         b, length, d = h.shape
         vocab = z.size(-1)
         weight = h.new_zeros(b, vocab, d)
-        momentum = torch.zeros_like(weight)
+        momentum = torch.zeros_like(weight) if self.beta_m and d else None
         bias = h.new_zeros(b, 1, vocab)
         precision = prior
         pos = torch.arange(length, device=h.device)
@@ -260,7 +262,7 @@ class ChunkedRLS(nn.Module):
         doc = reset.cumsum(-1)
         age = pos - (reset * pos).cummax(-1).values
         warm = (age.float() / self.warmup).clamp_max_(1).unsqueeze(-1)
-        gamma, beta, omega = self._powers.to(h).unbind()
+        gamma, beta, omega, bias_decay = self._powers.to(h).unbind()
 
         for start in range(0, length, self.chunk_size):
             block = h[:, start : start + self.chunk_size]
@@ -271,8 +273,8 @@ class ChunkedRLS(nn.Module):
             carry = (reset[:, start:end].cumsum(1) == 0).unsqueeze(-1)
             j = pos[:n]
             lag = j[:, None] - j[None, :]
-            coeff = self.eta_b * gamma[(lag - 1).clamp_min(0)]
-            inter = bias * gamma[:n, None]
+            coeff = self.eta_b * bias_decay[(lag - 1).clamp_min(0)]
+            inter = bias * bias_decay[:n, None]
             if d:
                 gain, precision = _gains(
                     block, prior, precision, carry, same, self.rho_rls
@@ -281,7 +283,8 @@ class ChunkedRLS(nn.Module):
                     self.eta_w * omega[lag.clamp_min(0)]
                 )
                 inter.addcmul_(block @ weight.mT, gamma[:n, None])
-                inter.addcmul_(block @ momentum.mT, self.beta_m * omega[:n, None])
+                if momentum is not None:
+                    inter.addcmul_(block @ momentum.mT, self.beta_m * omega[:n, None])
             inter.mul_(carry)
             coeff = coeff * same
             # Only the residual feedback is sequential. Read each target
@@ -292,15 +295,16 @@ class ChunkedRLS(nn.Module):
 
             tail = same[:, -1, :, None]
             decay = carry[:, -1:] * gamma[n]
-            bias.mul_(decay).baddbmm_(
-                (tail * gamma[n - j - 1, None]).mT, grad, alpha=self.eta_b
+            bias.mul_(carry[:, -1:] * bias_decay[n]).baddbmm_(
+                (tail * bias_decay[n - j - 1, None]).mT, grad, alpha=self.eta_b
             )
             if d:
                 gain.mul_(tail)
-                weight.mul_(decay).addcmul_(
-                    momentum, carry[:, -1:] * (self.beta_m * omega[n])
-                )
+                weight.mul_(decay)
+                if momentum is not None:
+                    weight.addcmul_(momentum, carry[:, -1:] * (self.beta_m * omega[n]))
                 weight.baddbmm_(grad.mT, gain * omega[n - j, None], alpha=self.eta_w)
-                momentum.mul_(carry[:, -1:] * beta[n]).baddbmm_(
-                    grad.mT, gain * beta[n - j - 1, None], alpha=self.eta_w
-                )
+                if momentum is not None:
+                    momentum.mul_(carry[:, -1:] * beta[n]).baddbmm_(
+                        grad.mT, gain * beta[n - j - 1, None], alpha=self.eta_w
+                    )

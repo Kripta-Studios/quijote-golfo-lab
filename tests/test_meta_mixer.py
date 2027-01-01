@@ -56,7 +56,7 @@ def test_soft_bayes_matches_fixed_share_and_simplex():
     )
 
 
-@pytest.mark.parametrize("count", [1, 3, 5, 7])
+@pytest.mark.parametrize("count", [1, 3, 5, 7, 8])
 def test_mixer_matches_weighted_probabilities_and_causal_target_alignment(count):
     ids = torch.tensor([[3, 2, 1, 0, 4], [2, 3, 2, 0, 4]])
     probs = torch.rand(count, 2, 5, 6, generator=torch.Generator().manual_seed(count))
