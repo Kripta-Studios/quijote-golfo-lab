@@ -10,18 +10,19 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
 from torch import Tensor, nn
-from torch.utils.flop_counter import FlopCounterMode
 
 from quijote_x.config import QuijoteXConfig
 from quijote_x.gpu_lock import find_lab_root, gpu_lock
 from quijote_x.uploop import uploop_expand
 from train.dist_align import Alignment
+from train.flops import Profile, audit
 from train.hybrid_optim import WSDSCooldownSoupAndEMA, active_rows, build_optimizers
 from train.losses import (
     AntiMemV2AndJha2026Controller,
@@ -43,7 +44,8 @@ from train.telemetry import (
     Dashboard,
     grad_norm,
     gradient_cosine,
-    gradients,
+    num_zeros,
+    parameter_grad_norm,
     step_optimizer,
     write_metrics,
 )
@@ -84,18 +86,71 @@ class SpikeGuard:
     mean: float = 0.0
     variance: float = 0.0
     count: int = 0
+    consecutive: int = 0
+    finite_skips: int = 0
+    emergency: bool = False
 
     def accept(self, loss: float, finite: bool) -> bool:
+        self.emergency = False
         if not finite or not math.isfinite(loss):
+            self.consecutive = 0
             return False
         delta = loss - self.mean
         if self.count >= 20 and delta > 4 * math.sqrt(self.variance):
-            return False
-        rate = max(0.02, 1 / (self.count + 1))
+            # After two rejected batches in this run, use emergency
+            # updates even for isolated finite spikes. Never spend the
+            # finite-skip allowance on a nonfinite step.
+            if self.consecutive < 2 and self.finite_skips < 2:
+                self.finite_skips += 1
+                self.consecutive += 1
+                return False
+            self.emergency = True
+        self.consecutive = 0
+        # After a persistent level shift, 8% gives the next equal observation
+        # a standardized residual of at most sqrt(.92/.08), below four.
+        rate = 0.08 if self.emergency else max(0.02, 1 / (self.count + 1))
         self.variance = (1 - rate) * (self.variance + rate * delta**2)
         self.mean += rate * delta
         self.count += 1
         return True
+
+
+@contextmanager
+def clipped_step(
+    opts: dict[str, torch.optim.Optimizer], norms: dict[str, Tensor], emergency: bool
+) -> Iterator[None]:
+    rates = (
+        [(group, group["lr"]) for opt in opts.values() for group in opt.param_groups]
+        if emergency
+        else []
+    )
+    try:
+        for group, rate in rates:
+            group["lr"] = rate * 0.25
+        for name, opt in opts.items():
+            limit = 0.25 if emergency else {"router": 0.5, "soap": 5.0}.get(name, 1.0)
+            for group in opt.param_groups:
+                params = [p for p in group["params"] if p.grad is not None]
+                if not params:
+                    continue
+                if any(p.grad.is_sparse for p in params):
+                    # Native clipping lacks COO support. Coalesce before measuring.
+                    norm = (
+                        norms[name]
+                        if len(opt.param_groups) == 1
+                        else parameter_grad_norm(params)
+                    )
+                    scale = (limit / (norm + 1e-6)).clamp(max=1.0)
+                    for p in params:
+                        p.grad.mul_(scale)
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        params, limit, error_if_nonfinite=True
+                    )
+        yield
+    finally:
+        for group, rate in rates:
+            group["lr"] = rate
 
 
 class Objectives(nn.Module):
@@ -103,7 +158,7 @@ class Objectives(nn.Module):
         super().__init__()
         self.model = model
         dim = model.get_input_embeddings().embedding_dim
-        self.ntp = CanonicalNTPLoss()
+        self.ntp = CanonicalNTPLoss(conf_reweight=cfg.conf_reweight)
         self.mtp = (
             HTSSSoftMTPLoss(dim, unigram, 160 if cfg.golfo else 128)
             if cfg.htss
@@ -164,8 +219,13 @@ def export(model: nn.Module, path: Path, tokenizer: Path | None = None) -> None:
         )
 
 
-def _balance(snis: Tensor, u: float, selected: dict[nn.Module, list[Tensor]]) -> None:
-    gamma = 0.001 * min(1, max(0, (0.95 - u) / 0.15))
+def _balance(
+    snis: Tensor,
+    u: float,
+    selected: dict[nn.Module, list[Tensor]],
+    bias_freeze_u: float = 0.95,
+) -> None:
+    gamma = 0.001 * min(1, max(0, (bias_freeze_u - u) / 0.15))
     for module, parts in selected.items():
         module.selected_indices = torch.cat(parts)
         module.update_aux_loss_free_bias(snis, gamma)
@@ -187,7 +247,13 @@ class _TokenRate:
 
 @contextmanager
 def _regularize(
-    model: nn.Module, anti: AntiMemV2AndJha2026Controller
+    model: nn.Module,
+    anti: AntiMemV2AndJha2026Controller,
+    *,
+    dropout: bool = True,
+    noise: bool = True,
+    mem_floor: float = 0.0,
+    lexical_blanking: float = 0.0,
 ) -> Iterator[None]:
     """Session 3 exposes scalar dropout settings on router, memory and Chorus."""
     if not anti.active or not hasattr(model, "layers"):
@@ -199,20 +265,48 @@ def _regularize(
         "expert_output_dropout": 0.15 if anti.golfo else 0.25,
         "ultramem_slot_dropout": 0.18 if anti.golfo else 0.30,
     }
-    rates = {k: _TokenRate(v * scale) for k, v in rates.items()}
+    rates = {k: _TokenRate(v * scale) for k, v in rates.items() if dropout}
+    floor = (scale > 0) * mem_floor
+    if mem_floor:
+        rates["ultramem_slot_dropout"] = _TokenRate(
+            torch.maximum(
+                floor,
+                (0.18 if anti.golfo else 0.30) * scale
+                if dropout
+                else torch.zeros_like(scale),
+            )
+        )
     old = []
-    hook = model.get_input_embeddings().register_forward_hook(
-        lambda m, a, y: anti.neftune(y)
-    )
+
+    def perturb(m: nn.Module, args: tuple[Tensor, ...], output: Tensor) -> Tensor:
+        result = anti.neftune(output) if noise else output
+        if lexical_blanking:
+            mask = (
+                (torch.rand_like(scale) < lexical_blanking)
+                & (scale > 0)
+                & (args[0] > 1)
+            )
+            result = result.masked_fill(mask.unsqueeze(-1), 0)
+        return result
+
+    hook = model.get_input_embeddings().register_forward_hook(perturb)
     try:
         for m in model.modules():
             for attr, rate in rates.items():
                 if hasattr(m, attr):
                     old.append((m, attr, getattr(m, attr)))
                     setattr(m, attr, rate)
-            if m is getattr(model, "chorus", None) and hasattr(m, "dropout"):
+            if (
+                (dropout or mem_floor)
+                and m is getattr(model, "chorus", None)
+                and hasattr(m, "dropout")
+            ):
                 old.append((m, "dropout", m.dropout))
-                m.dropout = _TokenRate((0.12 if anti.golfo else 0.20) * scale)
+                m.dropout = _TokenRate(
+                    torch.maximum(floor, (0.12 if anti.golfo else 0.20) * scale)
+                    if dropout
+                    else floor
+                )
         yield
     finally:
         hook.remove()
@@ -277,8 +371,24 @@ class Trainer:
             self.net.ntp.start_allowed = canonical(
                 torch.ones(1, 1, dtype=torch.long, device=self.device)
             )[0, 0]
-        self.opts = build_optimizers(self.net, len(self.steps), config.golfo)
-        self.schedule = WSDSCooldownSoupAndEMA(config.golfo)
+        offload = config.cpu_offload
+        if offload is None:
+            offload = (
+                self.device.type == "cpu"
+                or torch.cuda.get_device_properties(self.device).total_memory
+                < 24 * 1024**3
+            )
+        self.schedule = WSDSCooldownSoupAndEMA(
+            config.golfo, cpu_offload=offload, fast_ema=config.fast_ema
+        )
+        self.opts = self._optimizers()
+        self.profile = None
+        if isinstance(getattr(model, "config", None), QuijoteXConfig):
+            if config.grad_ckpt:
+                model.gradient_checkpointing_enable()
+            else:
+                model.gradient_checkpointing_disable()
+            self.profile = Profile.from_model(model, config.length)
         self.dashboard = Dashboard()
         self.guard = SpikeGuard()
         self.index = self.measured = self.phase_a_measured = self.kd_flops = (
@@ -287,6 +397,22 @@ class Trainer:
         self.skipped_steps: list[int] = []
         self.history: list[float | None] = []
         self.nonfinite = 0
+
+    def _optimizers(
+        self, inserted: set[Tensor] | None = None
+    ) -> dict[str, torch.optim.Optimizer]:
+        return build_optimizers(
+            self.net,
+            len(self.steps),
+            self.config.golfo,
+            inserted=inserted,
+            cpu_momentum=self.schedule.cpu_offload,
+            soap_freq=self.config.soap_freq,
+            wd_lr_squared=self.config.wd_lr_squared,
+            max_emb_row_norm=self.config.max_emb_row_norm,
+            engram_wd_zero=self.config.engram_wd_zero,
+            chorus_lr_mult=self.config.chorus_lr_mult,
+        )
 
     @torch.no_grad()
     def _grow(self, *, verify: bool) -> None:
@@ -319,12 +445,11 @@ class Trainer:
         # keep their identities. Rebuild only the partition and its names.
         params = dict(lm.named_parameters())
         fresh = {params[name] for name in names}
-        opts = build_optimizers(
-            self.net, len(self.steps), self.config.golfo, inserted=fresh
-        )
+        opts = self._optimizers(fresh)
         for key, opt in self.opts.items():
             opts[key].state.update(opt.state)
         self.opts = opts
+        self.profile = Profile.from_model(lm, self.config.length)
         current = {module: name for name, module in lm.named_modules()}
         for table in (self.dashboard.loads, self.dashboard.last_seen):
             remapped = {current[old_modules[name]]: v for name, v in table.items()}
@@ -355,6 +480,9 @@ class Trainer:
                 if self.device.type == "cuda"
                 else None,
                 "log_bytes": self.log.stat().st_size if self.log.exists() else 0,
+                "speed_bytes": (self.output / "speed.jsonl").stat().st_size
+                if (self.output / "speed.jsonl").exists()
+                else 0,
             },
             temp,
         )
@@ -368,7 +496,7 @@ class Trainer:
         state = torch.load(
             self.output / "resume.pt", map_location="cpu", weights_only=True
         )
-        if state["config"] != asdict(self.config):
+        if asdict(Config(**state["config"])) != asdict(self.config):
             raise ValueError("Incompatible training configuration")
         self.growth_diff = state["growth_diff"]
         if self.growth_diff is not None:
@@ -378,7 +506,8 @@ class Trainer:
             opt.load_state_dict(state["opts"][name])
         schedule = state["schedule"]
         for key in ("ema", "snapshots"):
-            schedule[key] = {k: t.to(self.device) for k, t in schedule[key].items()}
+            if not self.schedule.cpu_offload:
+                schedule[key] = {k: t.to(self.device) for k, t in schedule[key].items()}
         self.schedule.load_state_dict(schedule)
         self.dashboard.__dict__.update(state["dashboard"])
         for key in ("last_seen", "loads"):
@@ -393,6 +522,10 @@ class Trainer:
         torch.set_rng_state(state["rng"])
         if state["cuda"] is not None:
             torch.cuda.set_rng_state(state["cuda"], self.device)
+        speed = self.output / "speed.jsonl"
+        if speed.exists():
+            with speed.open("r+b") as f:
+                f.truncate(state["speed_bytes"])
         if self.log.exists():
             with self.log.open("r+b") as f:
                 f.truncate(state["log_bytes"])
@@ -426,110 +559,139 @@ class Trainer:
             for b in m.buffers()
         ]
         cosine = None
-        counter = FlopCounterMode(display=False)
-        with counter:
-            for i in range(0, step.size, cfg.microbatch):
-                sl = slice(i, i + cfg.microbatch)
-                x, y = tokens[sl, :-1], tokens[sl, 1:]
-                n = len(x)
-                ep = epochs[sl]
-                epoch = (
-                    int(ep[0])
-                    if ep[0] == ep[-1]
-                    else torch.as_tensor(ep, device=self.device)
+        if self.profile and (
+            step.start in (0, self.grow_at)
+            or (cfg.flop_audit_every and self.index % cfg.flop_audit_every == 0)
+        ):
+            result = audit(lm, tokens[:1, :-1], self.profile)
+            write_metrics(
+                self.output / "flop_audits.jsonl", dict(step=self.index + 1, **result)
+            )
+        for i in range(0, step.size, cfg.microbatch):
+            sl = slice(i, i + cfg.microbatch)
+            x, y = tokens[sl, :-1], tokens[sl, 1:]
+            n = len(x)
+            ep = epochs[sl]
+            epoch = (
+                int(ep[0])
+                if ep[0] == ep[-1]
+                else torch.as_tensor(ep, device=self.device)
+            )
+            anti = AntiMemV2AndJha2026Controller(u, epoch, snis[sl], cfg.golfo)
+            teacher = None
+            num_teacher = min(n, step.kd - i)
+            if num_teacher > 0:
+                with torch.autocast(
+                    self.device.type, dtype=torch.bfloat16, enabled=x.is_cuda
+                ):
+                    teacher = self.schedule.teacher(lm, x[:num_teacher]).logits
+                teacher_cost = (
+                    self.profile.count(lm, num_teacher) // 3
+                    if self.profile
+                    else cfg.costs.teacher * num_teacher
                 )
-                anti = AntiMemV2AndJha2026Controller(
-                    u, epoch if cfg.ep2_dropout else 1, snis[sl], cfg.golfo
-                )
-                teacher = None
-                num_teacher = min(n, step.kd - i)
-                if num_teacher > 0:
-                    before = counter.get_total_flops()
-                    with torch.autocast(
-                        self.device.type, dtype=torch.bfloat16, enabled=x.is_cuda
-                    ):
-                        teacher = self.schedule.teacher(lm, x[:num_teacher]).logits
-                    self.kd_flops += counter.get_total_flops() - before
-                allowed = self.canonical(x) if self.canonical else None
-                ref = (
-                    self.reference(step.start + i, x, y)
-                    if self.reference and u < 0.95
-                    else None
-                )
-                with _regularize(lm, anti):
-                    with torch.autocast(
-                        self.device.type, dtype=torch.bfloat16, enabled=x.is_cuda
-                    ):
-                        out = lm(x, return_hidden=True, anti=anti)
-                        ntp = self.net.ntp(
-                            out.logits,
+                self.kd_flops += teacher_cost
+                self.measured += teacher_cost
+            allowed = self.canonical(x) if self.canonical else None
+            ref = (
+                self.reference(step.start + i, x, y)
+                if self.reference and u < 0.95
+                else None
+            )
+            with _regularize(
+                lm,
+                anti,
+                dropout=cfg.ep2_dropout,
+                noise=cfg.anti_mem,
+                mem_floor=cfg.ep2_mem_dropout,
+                lexical_blanking=cfg.lexical_blanking,
+            ):
+                with torch.autocast(
+                    self.device.type, dtype=torch.bfloat16, enabled=x.is_cuda
+                ):
+                    out = lm(
+                        x, return_hidden=True, anti=anti if cfg.ep2_dropout else None
+                    )
+                    ntp = self.net.ntp(
+                        out.logits,
+                        x,
+                        y,
+                        u,
+                        snis[sl],
+                        ref,
+                        allowed,
+                        anti if cfg.anti_mem else None,
+                        fm=self.fm,
+                        start=step.start + i,
+                    )
+                    mtp = (
+                        self.net.mtp(
+                            out.h_out,
+                            ntp.logits,
+                            lm.get_input_embeddings().weight,
                             x,
                             y,
                             u,
-                            snis[sl],
-                            ref,
-                            allowed,
-                            anti if cfg.anti_mem else None,
-                            fm=self.fm,
-                            start=step.start + i,
                         )
-                        mtp = (
-                            self.net.mtp(
-                                out.h_out,
-                                ntp.logits,
-                                lm.get_input_embeddings().weight,
-                                x,
-                                y,
-                                u,
-                            )
-                            if self.net.mtp is not None
-                            else out.logits.new_zeros(())
-                        )
-                        cpl = (
-                            self.net.cpl(out.hidden_cpl, x, self.index, u)
-                            if self.net.cpl is not None
-                            else out.logits.new_zeros(())
-                        )
-                        kd = (
-                            self.schedule.distill(ntp.logits[:num_teacher], teacher, u)
-                            * (num_teacher / n)
-                            if teacher is not None
-                            else x.new_zeros(())
-                        )
-                        total = (ntp.total + mtp + cpl + kd) * (n / step.size)
-                    if log and not i:
-                        probe = out.hidden_cpl
-                        if hasattr(lm, "layers"):
-                            layer = lm.layers[2 * len(lm.layers) // 3]
-                            probe = next(
-                                p
-                                for p in layer.parameters()
-                                if p.ndim == 2 and p.requires_grad
-                            )
-                        cosine = gradient_cosine(ntp.total, mtp + cpl, probe)
-                    total.backward()
-                for param, ids in active_rows(lm).items():
-                    touched[param].append(ids)
-                for module in lm.modules():
-                    if hasattr(module, "update_aux_loss_free_bias"):
-                        selected[module].append(module.selected_indices)
-                self.dashboard.routing(lm, self.index + 1)
-                if self.alignment.has_labels and torch.isfinite(ntp.nll).all():
-                    self.dashboard.observe(
-                        step.start + i,
-                        len(self.stream),
-                        lang[sl],
-                        wiki[sl],
-                        gaz[sl],
-                        snis[sl],
-                        ntp.nll,
-                        self.sizes[y],
+                        if self.net.mtp is not None
+                        else out.logits.new_zeros(())
                     )
-                losses += torch.stack([ntp.total, mtp, cpl, kd]).detach() * (
-                    n / step.size
+                    cpl = (
+                        self.net.cpl(out.hidden_cpl, x, self.index, u)
+                        if self.net.cpl is not None
+                        else out.logits.new_zeros(())
+                    )
+                    kd = (
+                        self.schedule.distill(ntp.logits[:num_teacher], teacher, u)
+                        * (num_teacher / n)
+                        if teacher is not None
+                        else x.new_zeros(())
+                    )
+                    total = (ntp.total + mtp + cpl + kd) * (n / step.size)
+                if log and not i:
+                    probe = getattr(out, "cpl_stream", out.hidden_cpl)
+                    cosine = gradient_cosine(ntp.total, mtp + cpl, probe)
+                total.backward()
+            for param, ids in active_rows(lm).items():
+                touched[param].append(ids)
+            for module in lm.modules():
+                if (
+                    hasattr(module, "update_aux_loss_free_bias")
+                    and getattr(module, "router", True) is not None
+                ):
+                    selected[module].append(module.selected_indices)
+            self.dashboard.routing(lm, self.index + 1)
+            if self.alignment.has_labels and torch.isfinite(ntp.nll).all():
+                self.dashboard.observe(
+                    step.start + i,
+                    len(self.stream),
+                    lang[sl],
+                    wiki[sl],
+                    gaz[sl],
+                    snis[sl],
+                    ntp.nll,
+                    self.sizes[y],
                 )
-                del ntp, out, teacher, total, mtp, cpl, kd
-        self.measured += int(counter.get_total_flops())
+            losses += torch.stack([ntp.total, mtp, cpl, kd]).detach() * (n / step.size)
+            if self.profile:
+                self.measured += self.profile.count(lm, n)
+                dim = lm.config.hidden_size
+                if self.net.mtp is not None and mtp.requires_grad:
+                    rank = self.net.mtp.down.out_features
+                    self.measured += (
+                        6
+                        * n
+                        * (cfg.length - 1)
+                        * dim
+                        * (3 * rank + min(512, lm.config.vocab_size))
+                    )
+                if self.net.cpl is not None:
+                    anchors = self.net.cpl.anchors
+                    rank = self.net.cpl.projector.out_features
+                    self.measured += anchors * rank * (8 * dim + 4 * anchors + 4 * 32)
+            else:
+                self.measured += cfg.costs.base * n
+            del ntp, out, teacher, total, mtp, cpl, kd
         if self.measured > cfg.limit:
             raise RuntimeError(
                 "Observed FLOPs exceed budget. Increase the per-row charge."
@@ -542,18 +704,17 @@ class Trainer:
         ok = self.guard.accept(loss, finite)
         relative = {}
         if ok:
-            if "router" in self.opts:
-                torch.nn.utils.clip_grad_norm_(gradients(self.opts["router"]), 0.5)
-            for name, opt in self.opts.items():
-                ids = (
-                    {k: torch.cat(v) for k, v in touched.items()}
-                    if name == "rowadam"
-                    else None
-                )
-                relative[name] = step_optimizer(opt, ids, log)
+            with clipped_step(self.opts, norms, self.guard.emergency):
+                for name, opt in self.opts.items():
+                    ids = (
+                        {k: torch.cat(v) for k, v in touched.items()}
+                        if name == "rowadam"
+                        else None
+                    )
+                    relative[name] = step_optimizer(opt, ids, log)
             if self.net.cpl is not None:
                 self.net.cpl.update_ema(u)
-            _balance(snis, u, selected)
+            _balance(snis, u, selected, cfg.bias_freeze_u)
         else:
             self.skips += 1
             self.skipped_steps.append(self.index + 1)
@@ -567,7 +728,21 @@ class Trainer:
             "loss": self.history[-1],
             "components": losses.tolist() if finite else None,
             "grad_cos_aux_ntp": cosine if finite else None,
+            "num_zeros": num_zeros(lm) if cfg.log_num_zeros else None,
             "grad_norm": {k: float(v) if finite else None for k, v in norms.items()},
+            "param_abs_max": {
+                name: float(
+                    torch.stack(
+                        [
+                            torch.linalg.vector_norm(p.detach(), ord=float("inf"))
+                            for group in opt.param_groups
+                            for p in group["params"]
+                        ]
+                    ).max()
+                )
+                for name, opt in self.opts.items()
+                if name.startswith("G3")
+            },
             "rel_step": relative,
             "soap_cond": float(self.opts["soap"].soap_cond)
             if "soap" in self.opts
@@ -590,7 +765,9 @@ class Trainer:
         phase_a_end = next(
             (s.end for s in self.steps if s.start + s.size == self.grow_at), 0
         )
+        last_save = perf_counter()
         for step in self.steps[self.index : stop_after]:
+            start_time = perf_counter()
             previous = self.steps[self.index - 1].end if self.index else 0
             if self.measured + step.end - previous > cfg.limit:
                 raise RuntimeError("Next batch exceeds the remaining FLOP budget")
@@ -609,7 +786,39 @@ class Trainer:
             progress = step.end / self.steps[-1].end
             self.schedule.update(self.net.model, progress)
             if step.cut == 100:
+                if cfg.rung == "p50m_win_ep2":
+                    export(self.net.model, self.output / "pre_soup", self.tokenizer)
                 self.schedule.apply_soup(self.net.model)
+                if cfg.rung.startswith(("p30m_", "p50m_")):
+                    # Only the terminal checkpoint has consumed both FP32 banks.
+                    # Retain model, optimizer and counters for post-run forensics.
+                    self.schedule.ema.clear()
+                    self.schedule.snapshots.clear()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+                write_metrics(
+                    self.output / "speed.jsonl",
+                    {
+                        "step": self.index,
+                        "loss": self.history[-1],
+                        "emergency": self.guard.emergency,
+                        "measured_flops": self.measured,
+                        "soap_cond": float(self.opts["soap"].soap_cond)
+                        if "soap" in self.opts
+                        else None,
+                        "consecutive": self.guard.consecutive,
+                        "lr_multiplier": 0.25 if self.guard.emergency else 1.0,
+                        "rows": rows,
+                        "batch": step.size,
+                        "tokens_per_s": step.size
+                        * cfg.length
+                        / (perf_counter() - start_time),
+                        "peak_reserved": torch.cuda.max_memory_reserved(),
+                        "peak_allocated": torch.cuda.max_memory_allocated(),
+                        "skips": self.skips,
+                        "nonfinite": self.nonfinite,
+                    },
+                )
             if validating:
                 metrics.update(self.validate(self.net.model))
             a_rows = min(rows, self.grow_at)
@@ -653,21 +862,30 @@ class Trainer:
                             }
                         ),
                         skipped_steps=self.skipped_steps,
-                        lr_scale=self.schedule.lr_scale(step.u),
+                        lr_scale=self.schedule.lr_scale(step.u)
+                        * (0.25 if self.guard.emergency else 1.0),
                     ),
                 )
                 self.dashboard.reset()
-            if step.cut:
+            if step.cut and (
+                not cfg.rung.startswith(("p30m_", "p50m_"))
+                or step.cut >= (50 if cfg.rung == "p50m_win_ep2" else 100)
+            ):
                 path = self.output / f"ck_{step.cut:03d}"
                 export(self.net.model, path, self.tokenizer)
                 (path / "training.json").write_text(json.dumps(summary, indent=2))
                 self.save()
-            elif save_on_stop and self.index == stop_after:
+                last_save = perf_counter()
+            elif save_on_stop and (
+                self.index == stop_after or perf_counter() - last_save >= 1800
+            ):
                 self.save()
+                last_save = perf_counter()
         if self.index == len(self.steps):
             summary = json.loads((self.output / "ck_100/training.json").read_text())
             summary["parcial"] = (
-                cfg.total_rows is not None
+                cfg.rung.startswith("p30m_")
+                or cfg.total_rows is not None
                 or cfg.length != 1000
                 or not hasattr(self.net.model, "save_pretrained")
             )
@@ -696,7 +914,48 @@ def initialize_model(
     with torch.no_grad():
         for p in groups["G4b"] + groups["G4c"]:
             p.data = p.data.bfloat16()
+    model.gradient_checkpointing_enable()
     return model
+
+
+def runtime_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-grad-ckpt", action="store_true")
+    parser.add_argument("--soap-freq", type=int, default=10)
+    parser.add_argument("--flop-audit-every", type=int, default=0)
+    parser.add_argument("--vram-fraction", type=float)
+    parser.add_argument("--ep2-mem-dropout", type=float)
+    parser.add_argument("--lexical-blanking", type=float, nargs="?", const=0.1)
+    for name in ("cpu-offload", "anti-mem", "ep2-dropout", "fast-ema", "conf-reweight"):
+        parser.add_argument("--" + name, action=argparse.BooleanOptionalAction)
+
+
+def runtime_config(cfg: Config, args: argparse.Namespace) -> Config:
+    if (
+        args.soap_freq < 1
+        or args.flop_audit_every < 0
+        or (args.vram_fraction is not None and not 0 < args.vram_fraction <= 1)
+    ):
+        raise ValueError("Invalid SOAP frequency, audit interval or VRAM fraction")
+    return replace(
+        cfg,
+        grad_ckpt=not args.no_grad_ckpt,
+        soap_freq=args.soap_freq,
+        flop_audit_every=args.flop_audit_every,
+        vram_fraction=args.vram_fraction,
+        cpu_offload=args.cpu_offload,
+        anti_mem=cfg.anti_mem if args.anti_mem is None else args.anti_mem,
+        ep2_dropout=cfg.ep2_dropout if args.ep2_dropout is None else args.ep2_dropout,
+        fast_ema=cfg.fast_ema if args.fast_ema is None else args.fast_ema,
+        conf_reweight=cfg.conf_reweight
+        if args.conf_reweight is None
+        else args.conf_reweight,
+        ep2_mem_dropout=cfg.ep2_mem_dropout
+        if args.ep2_mem_dropout is None
+        else args.ep2_mem_dropout,
+        lexical_blanking=cfg.lexical_blanking
+        if args.lexical_blanking is None
+        else args.lexical_blanking,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -734,12 +993,14 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         default=None,
     )
+    runtime_options(parser)
     args = parser.parse_args(argv)
     if args.gpu_lock is None:
         args.gpu_lock = find_lab_root() / "artifacts/gpu.lock"
 
     audit = json.loads(args.audit.read_text(encoding="utf-8"))
     cfg = config_from_audit(audit, args.track, args.microbatch, args.seed, args.uploop)
+    cfg = runtime_config(cfg, args)
     rows = ParquetRows(args.shard)
     if len(rows) != (2_000_000 if cfg.golfo else 500_000):
         parser.error("Expected one 500k Mini shard or all four 500k Golfo shards")
@@ -763,6 +1024,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     phase = "phase_a" if args.uploop else "phase_b"
     with gpu_lock(args.gpu_lock):
+        if cfg.vram_fraction:
+            torch.cuda.set_per_process_memory_fraction(cfg.vram_fraction)
         torch.manual_seed(cfg.seed)
         model = initialize_model(
             preset(),

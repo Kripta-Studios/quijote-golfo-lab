@@ -3,6 +3,7 @@
 import math
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -109,11 +110,44 @@ class NTPResult:
     weights: Tensor
 
 
+class _LogPartition(torch.autograd.Function):
+    """Bound FP32 workspaces to 256 token positions even at full vocabulary."""
+
+    @staticmethod
+    def forward(ctx: Any, logits: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:
+        flat = logits.flatten(0, 1)
+        lse = torch.cat(
+            [torch.logsumexp(t.float(), -1) for t in flat.split(256)]
+        ).view_as(targets)
+        ctx.save_for_backward(logits, targets, lse)
+        return lse, logits.gather(-1, targets.unsqueeze(-1)).squeeze(-1).float()
+
+    @staticmethod
+    def backward(ctx: Any, d_lse: Tensor, d_gold: Tensor) -> tuple[Tensor, None]:
+        logits, targets, lse = ctx.saved_tensors
+        grad = torch.empty_like(logits, memory_format=torch.contiguous_format)
+        for x, z, d, out in zip(
+            logits.flatten(0, 1).split(256),
+            lse.reshape(-1, 1).split(256),
+            d_lse.reshape(-1, 1).split(256),
+            grad.flatten(0, 1).split(256),
+            strict=True,
+        ):
+            out.copy_((x.float() - z).exp_().mul_(d))
+        ids = targets.unsqueeze(-1)
+        gold = grad.gather(-1, ids) + d_gold.to(grad.dtype).unsqueeze(-1)
+        grad.scatter_(-1, ids, gold)
+        return grad, None
+
+
 class CanonicalNTPLoss(nn.Module):
     """Use a causal DFA's [B,T,V] legal set after x, with [V] at document reset."""
 
-    def __init__(self, start_allowed: Tensor | None = None):
+    def __init__(
+        self, start_allowed: Tensor | None = None, *, conf_reweight: bool = False
+    ):
         super().__init__()
+        self.conf_reweight = conf_reweight
         self.register_buffer("start_allowed", start_allowed)
 
     def forward(
@@ -138,8 +172,8 @@ class CanonicalNTPLoss(nn.Module):
                 raise ValueError("Canonical mask rejected a training target")
             logits = logits.masked_fill(~legal, -torch.inf)
 
-        lse = torch.logsumexp(logits.float(), dim=-1)
-        nll = lse - logits.gather(-1, y.unsqueeze(-1)).squeeze(-1).float()
+        lse, gold = _LogPartition.apply(logits, y)
+        nll = lse - gold
         z_loss = lse.square().mean()
         weights = torch.ones_like(nll) if snis is None else snis
         if reference is not None and u < 0.95:
@@ -152,6 +186,10 @@ class CanonicalNTPLoss(nn.Module):
             mix = fm.mix(start, x, y, logits)
             drop = torch.rand(nll.shape, device=nll.device) < 0.30
             objective = torch.where(drop, nll, 0.5 * (nll + mix))
+        if self.conf_reweight:
+            joint = mix if fm is not None else nll
+            confidence = 0.35 + (1 - (-joint.detach()).exp()).clamp_min(0).pow(0.25)
+            weights = weights * (confidence / confidence.mean(-1, keepdim=True))
         total = (objective * weights).mean() + (
             1e-4 - 8e-5 * _ramp(u, 0.95, 1)
         ) * z_loss
@@ -289,6 +327,7 @@ class CPLInfoNCEWeakSIGRegLoss(nn.Module):
     def forward(
         self, h: Tensor, x: Tensor, step: int, u: float, doc_id: Tensor | None = None
     ) -> Tensor:
+        self.anchors = 0
         weight = cpl_weight(u)
         phase = step % 4
         if not weight or x.size(1) <= phase + 3:
@@ -316,6 +355,7 @@ class CPLInfoNCEWeakSIGRegLoss(nn.Module):
         z = self.projector(h[:, anchors][valid]).float()
         queries = F.normalize(z)
         ids = docs[valid]
+        self.anchors = len(ids)
         rows = torch.arange(len(ids), device=x.device)
         if len(ids) <= 1024:
             loss = _nce_sum(queries, keys, rows, ids)

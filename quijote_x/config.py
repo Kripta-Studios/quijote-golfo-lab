@@ -40,6 +40,15 @@ class QuijoteXConfig(PretrainedConfig):
         bilinear_rank: int = 32,
         ple_dim: int = 32,
         rope_theta: float = 10000.0,
+        rope_theta_swa: float | None = None,
+        partial_rotary_factor: float = 1.0,
+        use_attn_sink: bool = False,
+        segmented_attn: bool = False,
+        clb_mode: str = "legacy",
+        moe_affinity: str = "sigmoid",
+        hash_route_layers: int = 0,
+        engram_v2: bool = False,
+        inner_routes: str | None = None,
         rms_norm_eps: float = DEFAULT_RMS_NORM_EPS,
         use_grouped_mm: bool = True,
         use_ultramem: bool = True,
@@ -66,7 +75,24 @@ class QuijoteXConfig(PretrainedConfig):
         self.num_key_value_heads = num_key_value_heads
         self.max_position_embeddings = max_position_embeddings
         self.sliding_window = sliding_window
+        if moe_affinity not in ("sigmoid", "sqrt_softplus"):
+            raise ValueError("Invalid MoE affinity")
+        if not 0 <= hash_route_layers <= len(expert_counts):
+            raise ValueError("Invalid number of hash layers")
+        self.moe_affinity = moe_affinity
+        self.hash_route_layers = hash_route_layers
+        self.engram_v2 = engram_v2
+        if inner_routes not in (None, "inner3", "inner6"):
+            raise ValueError("Invalid inner routes")
+        self.inner_routes = inner_routes
         self.expert_counts = list(expert_counts)
+        # Dense prefix layers adopt the width of the first real expert stage.
+        first = next((n for n in expert_counts if n), 0)
+        for i in range(hash_route_layers):
+            count = expert_counts[i] or first
+            if not 1 <= moe_top_k <= count:
+                raise ValueError("Hash routing requires K distinct real experts")
+            self.expert_counts[i] = count
         self.num_hidden_layers = len(expert_counts)
         self.global_layers = list(global_layers)
         self.injection_layers = list(injection_layers)
@@ -85,6 +111,17 @@ class QuijoteXConfig(PretrainedConfig):
         self.morph_slots = morph_slots
         self.bilinear_rank = bilinear_rank
         self.ple_dim = ple_dim
+        if not 0 <= partial_rotary_factor <= 1 or (
+            rope_theta_swa is not None and not rope_theta_swa > 0
+        ):
+            raise ValueError("Invalid rotary fraction or sliding-window base")
+        self.rope_theta_swa = rope_theta_swa
+        self.partial_rotary_factor = partial_rotary_factor
+        self.use_attn_sink = use_attn_sink
+        self.segmented_attn = segmented_attn
+        if clb_mode not in ("legacy", "mhc_lite"):
+            raise ValueError("Invalid CLB mode")
+        self.clb_mode = clb_mode
         self.rope_theta = rope_theta
         self.rms_norm_eps = rms_norm_eps
         self.use_grouped_mm = use_grouped_mm
@@ -212,6 +249,26 @@ class QuijoteXConfig(PretrainedConfig):
                 }
                 | overrides
             )
+        )
+
+    @classmethod
+    def proxy_final_20l(cls, **overrides) -> Self:
+        return cls.mini_final(
+            **(
+                {
+                    "mem_slots": 256**2,
+                    "exact_slots": 2**19,
+                    "canonical_slots": 2**18,
+                    "morph_slots": 2**17,
+                }
+                | overrides
+            )
+        )
+
+    @classmethod
+    def proxy_phase_a_12l(cls, **overrides) -> Self:
+        return cls.proxy_final_20l(**overrides)._retain(
+            tuple(cls.mini_phase_a().layer_map)
         )
 
     @classmethod

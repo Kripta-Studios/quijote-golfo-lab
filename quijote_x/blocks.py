@@ -7,22 +7,81 @@ from torch import Tensor, nn
 from .config import DEFAULT_RMS_NORM_EPS, QuijoteXConfig
 
 
+class RMSNorm(nn.RMSNorm):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, self.normalized_shape, self.weight.to(x.dtype), self.eps)
+
+
+Gates = tuple[Tensor, Tensor, Tensor]
+
+
+class MHCLite(nn.Module):
+    """One projection for the two reads, two writes and one identity probability."""
+
+    def __init__(self, d: int, eps: float) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.zeros(5, 2 * d))
+        self.alpha = nn.Parameter(torch.full((3,), 0.01))
+        self.bias = nn.Parameter(torch.tensor([0.0, 0.0, 0.0, 0.0, 4.0]))
+        self.growth = nn.Parameter(torch.ones(()))
+
+    def forward(self, h: Tensor) -> Gates:
+        z = F.rms_norm(h.flatten(-2), (self.weight.size(1),), eps=self.eps)
+        raw = F.linear(z, self.weight).float()
+        pre, post, res = raw.split((2, 2, 1), -1)
+        b_pre, b_post, b_res = self.bias.split((2, 2, 1))
+        return (
+            (self.alpha[0] * pre + b_pre).sigmoid(),
+            2.0 * (self.alpha[1] * post + b_post).sigmoid(),
+            (self.alpha[2] * res + b_res).sigmoid(),
+        )
+
+    def write(self, h: Tensor, y: Tensor, gates: Gates) -> Tensor:
+        _, post, p = gates
+        # A newly inserted port starts at exact identity even for unequal streams.
+        # Use the right derivative at zero so the first backward can open it.
+        magnitude = torch.where(self.growth < 0, -self.growth, self.growth)
+        gain = torch.where(magnitude >= 1, 1.0, magnitude)
+        swap = ((1 - p) * gain).to(h.dtype)
+        a, b = h.unbind(-2)
+        mixed = torch.stack(((1 - swap) * a + swap * b, (1 - swap) * b + swap * a), -2)
+        return mixed + (post * gain).to(h.dtype).unsqueeze(-1) * y.unsqueeze(-2)
+
+
 class CleanCLBSublayer(nn.Module):
     def __init__(
-        self, d: int, stream: int, *, eps: float = DEFAULT_RMS_NORM_EPS
+        self,
+        d: int,
+        stream: int,
+        *,
+        eps: float = DEFAULT_RMS_NORM_EPS,
+        mode: str = "legacy",
     ) -> None:
         super().__init__()
-        self.norm = nn.RMSNorm(d, eps=eps)
+        self.norm = RMSNorm(d, eps=eps)
+        self.mhc = MHCLite(d, eps) if mode == "mhc_lite" else None
+        if self.mhc is not None:
+            return
         self.read_logits = nn.Parameter(torch.zeros(2))
         self.a = nn.Parameter(torch.zeros(()))
         self.beta = nn.Parameter(torch.tensor([1.0 - stream, float(stream)]))
 
-    def read(self, h: Tensor) -> Tensor:
+    def prepare(self, h: Tensor) -> tuple[Tensor, Gates | None]:
+        gates = self.mhc(h) if self.mhc is not None else None
+        return self.read(h, gates), gates
+
+    def read(self, h: Tensor, gates: Gates | None = None) -> Tensor:
+        if self.mhc is not None:
+            pre, _, _ = self.mhc(h) if gates is None else gates
+            return self.norm((pre.to(h.dtype).unsqueeze(-1) * h).sum(-2))
         w0, w1 = self.read_logits.softmax(0).unbind()
         h0, h1 = h.unbind(-2)
         return self.norm(w0 * h0 + w1 * h1)
 
-    def write(self, h: Tensor, y: Tensor) -> Tensor:
+    def write(self, h: Tensor, y: Tensor, gates: Gates | None = None) -> Tensor:
+        if self.mhc is not None:
+            return self.mhc.write(h, y, self.mhc(h) if gates is None else gates)
         h0, h1 = h.unbind(-2)
         a = self.a.float() if h.dtype in (torch.float16, torch.bfloat16) else self.a
         square = a.square()
@@ -62,7 +121,20 @@ class HybridAttention(nn.Module):
         self.n_heads = config.num_attention_heads
         self.n_kv = config.num_key_value_heads
         self.head_dim = d // self.n_heads
+        self.rot_dim = (
+            int(self.head_dim * getattr(config, "partial_rotary_factor", 1.0)) // 2 * 2
+        )
+        self.attn_sink = (
+            nn.Parameter(torch.zeros(self.n_heads))
+            if getattr(config, "use_attn_sink", False)
+            else None
+        )
         self.theta = config.rope_theta
+        if (
+            layer_idx not in config.global_layers
+            and getattr(config, "rope_theta_swa", None) is not None
+        ):
+            self.theta = config.rope_theta_swa
         self.window = (
             None if layer_idx in config.global_layers else config.sliding_window
         )
@@ -71,28 +143,48 @@ class HybridAttention(nn.Module):
         self.W_k = nn.Linear(d, self.n_kv * self.head_dim, bias=False)
         self.W_v = nn.Linear(d, self.n_kv * self.head_dim, bias=False)
         self.W_o = nn.Linear(d, d, bias=False)
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.lambda_v = nn.Parameter(torch.tensor(0.5)) if layer_idx else None
 
     def _rope(self, q: Tensor, k: Tensor, doc_ids: Tensor) -> tuple[Tensor, Tensor]:
+        if not self.rot_dim:
+            return q, k
         t = torch.arange(q.size(2), device=q.device)
         start = F.pad(doc_ids[:, 1:] != doc_ids[:, :-1], (1, 0), value=True)
         pos = t - (start * t).cummax(dim=1).values
         omega = self.theta ** (
-            -torch.arange(0, self.head_dim, 2, device=q.device, dtype=torch.float32)
-            / self.head_dim
+            -torch.arange(0, self.rot_dim, 2, device=q.device, dtype=torch.float32)
+            / self.rot_dim
         )
         angles = pos[:, None, :, None].float() * omega
         cos, sin = angles.cos(), angles.sin()
 
         def rotate(x: Tensor) -> Tensor:
-            left, right = x.float().chunk(2, dim=-1)
+            left, right = x[..., : self.rot_dim].float().chunk(2, dim=-1)
             return torch.cat(
-                (left * cos - right * sin, right * cos + left * sin), -1
+                (
+                    left * cos - right * sin,
+                    right * cos + left * sin,
+                    x[..., self.rot_dim :],
+                ),
+                -1,
             ).to(x.dtype)
 
         return rotate(q), rotate(k)
+
+    def _attention(self, q: Tensor, k: Tensor, v: Tensor, attn_mask: Tensor) -> Tensor:
+        """Queries are interleaved by GQA group within each time step."""
+        if self.attn_sink is None:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        group = self.n_heads // self.n_kv
+        scores = (q @ k.mT).float().mul_(self.head_dim**-0.5)
+        scores.masked_fill_(~attn_mask, -torch.inf)
+        sink = self.attn_sink.float().view(1, self.n_kv, 1, group, 1)
+        scores = scores.unflatten(2, (-1, group))
+        probs = torch.cat((scores, sink.expand_as(scores[..., :1])), -1).softmax(-1)
+        # Discard the zero-value column before the second GEMM.
+        return probs[..., :-1].flatten(2, 3).to(v.dtype) @ v
 
     def attend(
         self,
@@ -116,7 +208,7 @@ class HybridAttention(nn.Module):
                 if attention_mask is not None:
                     mask &= attention_mask[:, None, :stop].bool()
                 chunks.append(
-                    F.scaled_dot_product_attention(
+                    self._attention(
                         query[:, :, start:stop].flatten(2, 3),
                         k[:, :, :stop],
                         v[:, :, :stop],
@@ -159,9 +251,7 @@ class HybridAttention(nn.Module):
             valid = F.pad(attention_mask.bool(), (self.window, pad))
             mask &= valid.unfold(1, span, size).unsqueeze(2)
         mask = mask.flatten(0, 1)[:, None].repeat_interleave(group, dim=2)
-        out = F.scaled_dot_product_attention(
-            query, windows(k), windows(v), attn_mask=mask
-        )
+        out = self._attention(query, windows(k), windows(v), attn_mask=mask)
         return (
             out.reshape(b, count, kv, size * group, d)
             .transpose(1, 2)
@@ -226,9 +316,9 @@ class SplineKAN7SwiGLU(nn.Module):
 class ReadoutSkip(nn.Module):
     def __init__(self, d: int, *, eps: float = DEFAULT_RMS_NORM_EPS) -> None:
         super().__init__()
-        self.norm_3q = nn.RMSNorm(d, eps=eps)
-        self.norm_half = nn.RMSNorm(d, eps=eps)
-        self.norm = nn.RMSNorm(d, eps=eps)
+        self.norm_3q = RMSNorm(d, eps=eps)
+        self.norm_half = RMSNorm(d, eps=eps)
+        self.norm = RMSNorm(d, eps=eps)
         self.eta = nn.Parameter(torch.zeros(2))
         self.lambda_back = nn.Parameter(torch.zeros(()))
 

@@ -180,8 +180,12 @@ def _predict(batch: RecordBatch, pieces: list[str], heads: _Heads) -> _Segments:
     )
 
 
-def build(shard: Path | Sequence[Path], tokenizer: Path) -> _Segments:
+def build(
+    shard: Path | Sequence[Path], tokenizer: Path, *, proxy: bool = False
+) -> _Segments:
     paths = ordered_shards(shard)
+    if proxy and len(paths) != 1:
+        raise ValueError("Expected first shard only")
     if "bpb_heldout" in tokenizer.resolve().as_posix().casefold():
         raise ValueError("Expected a training tokenizer")
     from pyarrow.parquet import ParquetFile
@@ -199,6 +203,8 @@ def build(shard: Path | Sequence[Path], tokenizer: Path) -> _Segments:
                 print(f"Elkan-Noto c={heads.propensity:.6f}", flush=True)
             for i, batch in enumerate(pf.iter_batches(5000, use_threads=False)):
                 predictions.append(_predict(batch, pieces, heads))
+                if proxy and i == 19:
+                    break
                 if i % 10 == 9:
                     print(
                         f"Shard {index + 1}/{len(paths)}: {i + 1}% scored", flush=True
@@ -415,8 +421,11 @@ def main() -> None:
     parser.add_argument("--shard", type=Path, nargs="+", required=True)
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--proxy100k", action="store_true")
     args = parser.parse_args()
-    nums, ends, lang, wiki, gaz, expected, raw = build(args.shard, args.tokenizer)
+    nums, ends, lang, wiki, gaz, expected, raw = build(
+        args.shard, args.tokenizer, proxy=args.proxy100k
+    )
     offsets = np.r_[0, nums].cumsum(dtype=np.int32)
     lengths = _lengths(offsets, ends)
     for name, ids in (("char", raw), ("prior+char", lang)):

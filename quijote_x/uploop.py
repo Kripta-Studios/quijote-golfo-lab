@@ -8,6 +8,7 @@ from torch import nn
 
 from .config import QuijoteXConfig
 from .modeling_quijote_x import QuijoteXForCausalLM
+from .tri_sparse import ReverseTaperedLatentMoE
 
 
 @torch.no_grad()
@@ -47,17 +48,34 @@ def uploop_expand(
             raise ValueError("A new layer needs a predecessor in its expert stage")
         clone = deepcopy(layers[-1])
         clone.attention.window = None if i in dst.global_layers else dst.sliding_window
+        clone.attention.theta = (
+            dst.rope_theta
+            if i in dst.global_layers
+            else dst.rope_theta_swa or dst.rope_theta
+        )
         for port in (clone.attn_port, clone.ffn_port):
-            port.a.zero_()
-            port.beta.zero_()
+            if port.mhc is not None:
+                port.mhc.growth.zero_()
+            else:
+                port.a.zero_()
+                port.beta.zero_()
         clone.unet_gamma = (
-            nn.Parameter(clone.attn_port.a.new_zeros(()))
+            nn.Parameter(clone.attn_port.norm.weight.new_zeros(()))
             if i in dst.skip_sources
             else None
         )
         moe = clone.sparse.moe
         moe.selected_indices = None
-        moe.router.weight.add_(torch.randn_like(moe.router.weight), alpha=1e-3)
+        if moe.router is not None:
+            moe.router.weight.add_(torch.randn_like(moe.router.weight), alpha=1e-3)
+        else:
+            # Keep the copied experts but derive routing from the destination
+            # layer's seed and position relative to the hash prefix.
+            clone.sparse.moe = (
+                ReverseTaperedLatentMoE(dst, count, layer_idx=i, experts=moe.experts)
+                .to(moe.experts.W_gate)
+                .train(moe.training)
+            )
         memory = clone.sparse.ultramem
         if memory is not None:
             memory.touched_indices = None

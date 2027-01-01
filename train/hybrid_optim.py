@@ -11,6 +11,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Optimizer
+from torch.utils.checkpoint import checkpoint
+
+from quijote_x.modeling_quijote_x import dense_group
 
 Group = dict[str, Any]
 Params = Iterable[Tensor] | Iterable[Group]
@@ -19,6 +22,8 @@ FORBIDDEN = re.compile("engram|chorus|hash|ultramem|router|moe_bias", re.IGNOREC
 
 class _MixedOptimizer(Optimizer):
     """Keep state dtypes independent of parameter dtype across checkpoint loads."""
+
+    cpu_momentum: bool = False
 
     def load_state_dict(self, state_dict: dict) -> None:
         # The default loader casts *every* buffer (including INT8) to weight dtype.
@@ -35,7 +40,9 @@ class _MixedOptimizer(Optimizer):
             for idx, p in zip(saved["params"], current["params"], strict=True):
                 if idx in state_dict["state"]:
                     self.state[p] = {
-                        k: v.to(p.device) if isinstance(v, Tensor) else v
+                        k: v.to("cpu" if self.cpu_momentum and k == "m" else p.device)
+                        if isinstance(v, Tensor)
+                        else v
                         for k, v in state_dict["state"][idx].items()
                     }
 
@@ -67,7 +74,11 @@ class FullTwoSidedSOAP(_MixedOptimizer):
         lr: float = 0.0015,
         weight_decay: float = 0.1,
         freq: int = 10,
+        wd_lr_squared: bool = False,
     ):
+        self.wd_lr_squared = wd_lr_squared
+        if freq < 1:
+            raise ValueError("SOAP frequency must be positive")
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "freq": freq})
         self.soap_cond = torch.tensor(0.0)
 
@@ -78,10 +89,14 @@ class FullTwoSidedSOAP(_MixedOptimizer):
         for axis, key in enumerate(("L", "R")):
             if key not in s:
                 continue
-            eig, q = torch.linalg.eigh(s[key])
-            # Report a finite lower bound on condition for singular factors.
-            maximum = eig[-1].clamp_min(1e-30)
-            conds[axis] = maximum / eig[0].clamp_min(maximum * 1e-12)
+            # For a PSD covariance, trace bounds its largest eigenvalue.
+            # A 5 ppm trace ridge caps the ideal condition at 200001 even
+            # for rank-one factors. Keep the EMA free of accumulated ridge.
+            factor = s[key].clone()
+            ridge = (factor.trace() * 5e-6).clamp_min(1e-20)
+            factor.diagonal().add_(ridge)
+            eig, q = torch.linalg.eigh(factor)
+            conds[axis] = eig[-1] / eig[0].clamp_min(1e-30)
             bases[axis] = q
         s["cond"] = torch.stack(list(conds.values())).max()
         if len(bases) == 2 and s["cond"] > 1e5:
@@ -123,12 +138,20 @@ class FullTwoSidedSOAP(_MixedOptimizer):
                 if right is not None:
                     m, g = m @ right, g @ right
                 v = s["v"].lerp_(g.square(), 0.05)
-                update = (m / (1 - 0.9**t)) / ((v / (1 - 0.95**t)).sqrt() + 1e-8)
+                update = (m / (1 - 0.9**t)) / (
+                    (v / (1 - 0.95**t)).clamp_min_(1e-16).sqrt_() + 1e-8
+                )
                 if right is not None:
                     update = update @ right.T
                 if left is not None:
                     update = left @ update
-                _cautious_update(p, update, group)
+                # Bound the entire delta, including cautious decay, in the
+                # original coordinates after transporting the variance.
+                update.add_(
+                    torch.where(p * update > 0, p, 0), alpha=group["weight_decay"]
+                )
+                rms = update.norm() / math.sqrt(update.numel())
+                p.add_(update.div_(rms.clamp_min(1.0)), alpha=-group["lr"])
         if conds:
             self.soap_cond = torch.stack(conds).max()
 
@@ -163,7 +186,17 @@ def _polar_express(x: Tensor) -> tuple[Tensor, Tensor]:
 class NorMuonPolarExpress3D(_MixedOptimizer):
     """Each [expert, out, in] slice owns its normalization and cautious mask."""
 
-    def __init__(self, params: Params, lr: float = 0.018, weight_decay: float = 0.05):
+    def __init__(
+        self,
+        params: Params,
+        lr: float = 0.018,
+        weight_decay: float = 0.05,
+        *,
+        cpu_momentum: bool = False,
+        wd_lr_squared: bool = False,
+    ):
+        self.wd_lr_squared = wd_lr_squared
+        self.cpu_momentum = cpu_momentum
         super().__init__(params, {"lr": lr, "weight_decay": weight_decay})
         self.pe_ortho_err = torch.tensor(0.0)
 
@@ -178,8 +211,15 @@ class NorMuonPolarExpress3D(_MixedOptimizer):
                 s = self.state[p]
                 if not s:
                     experts, out, _ = g.shape
-                    s.update(m=torch.zeros_like(g), v=g.new_zeros(experts, out, 1))
-                momentum = s["m"].lerp_(g, 0.05)
+                    s.update(
+                        m=torch.zeros_like(
+                            g, device="cpu" if self.cpu_momentum else g.device
+                        ),
+                        v=g.new_zeros(experts, out, 1),
+                    )
+                momentum = s["m"].to(g.device).lerp_(g, 0.05)
+                if self.cpu_momentum:
+                    s["m"].copy_(momentum)
                 live = momentum.norm(dim=(-2, -1), keepdim=True) >= 1e-7
                 polar, error = _polar_express(torch.lerp(g, momentum, 0.95))
                 errors.append(torch.where(live, error, 0).amax())
@@ -258,11 +298,13 @@ class SafeDenseAdEMAMix(_MixedOptimizer):
                 m = s["m"].lerp_(g, 0.1)
                 slow = s["slow"].lerp_(g, 1 - beta3)
                 v = s["v"].lerp_(g.square(), 0.05)
-                numerator = m / (1 - 0.9**t) + group["alpha"] * f * slow
+                # A stale slow moment can outlive the fast second moment
+                # by hundreds of steps, especially on rare embedding rows.
+                denom = (v / (1 - 0.95**t)).sqrt_().add_(1e-8)
+                bounded = slow.clamp(min=-denom, max=denom)
+                numerator = m / (1 - 0.9**t) + group["alpha"] * f * bounded
                 p.mul_(1 - group["lr"] * group["weight_decay"])
-                p.addcdiv_(
-                    numerator, (v / (1 - 0.95**t)).sqrt() + 1e-8, value=-group["lr"]
-                )
+                p.addcdiv_(numerator, denom, value=-group["lr"])
 
 
 def _sr_bf16(x: Tensor) -> Tensor:
@@ -289,10 +331,20 @@ class RowAdamINT8Sparse(_MixedOptimizer):
         lr: float = 0.004,
         weight_decay: float = 0.0,
         chorus: bool = False,
+        *,
+        engram_wd_zero: bool = False,
+        chorus_lr_mult: float = 1.0,
     ):
         super().__init__(
             params, {"lr": lr, "weight_decay": weight_decay, "chorus": chorus, "u": 0.0}
         )
+        for group in self.param_groups:
+            if group["chorus"]:
+                group["lr"] *= chorus_lr_mult
+                if "base_lr" in group:
+                    group["base_lr"] *= chorus_lr_mult
+                if engram_wd_zero:
+                    group.update(weight_decay=0.0, wd1=0.0, wd2=0.0)
 
     def load_state_dict(self, state_dict: dict) -> None:
         super().load_state_dict(state_dict)
@@ -394,14 +446,20 @@ def _role(name: str, p: Tensor, sparse: bool) -> str:
         return "chorus"
     if p.ndim == 3 and "experts" in name:
         return "muon"
-    if p.ndim == 2 and leaf in ("emb", "embed_tokens", "wte", "lm_head", "embedding"):
-        return "embedding"
+    if p.ndim == 2 and leaf in (
+        "emb",
+        "ple",
+        "embed_tokens",
+        "wte",
+        "lm_head",
+        "embedding",
+    ):
+        return "G3a"
     if p.ndim == 2 and leaf not in (
         "knots",
         "slopes",
         "copy_scale",
         "constant",
-        "ple",
         "core",
     ):
         return "soap"
@@ -414,14 +472,22 @@ def build_optimizers(
     golfo: bool = False,
     *,
     inserted: set[Tensor] | None = None,
+    soap_freq: int = 10,
+    cpu_momentum: bool = False,
+    wd_lr_squared: bool = False,
+    max_emb_row_norm: float | None = None,
+    engram_wd_zero: bool = False,
+    chorus_lr_mult: float = 1.0,
 ) -> dict[str, Optimizer]:
     """Partition by identity, including tied embeddings and train-only projectors."""
     # Each tuple is (optimizer, Mini LR, Golfo LR, first WD, repeated WD).
     recipe = {
         "soap": ("soap", 0.0015, 0.0012, 0.10, 0.15),
         "muon": ("muon", 0.018, 0.015, 0.05, 0.12),
-        "embedding": ("ademamix", 0.003, 0.0025, 0.01, 0.02),
-        "dense": ("ademamix", 0.002, 0.0015, 0.0, 0.0),
+        "G3a": ("G3a", 0.003, 0.003, 0.01, 0.01),
+        "G3b_decay": ("G3b_decay", 0.002, 0.002, 0.01, 0.01),
+        "G3b_nodecay": ("G3b_nodecay", 0.002, 0.002, 0.0, 0.0),
+        "G3c_port_a": ("G3c_port_a", 0.002, 0.002, 0.0, 0.0),
         "aux": ("aux", 0.002, 0.0015, 0.0, 0.0),
         "router": ("router", 0.001, 0.0008, 0.01, 0.05),
         "keys": ("rowadam", 0.002, 0.0015, 0.0, 0.0),
@@ -437,7 +503,7 @@ def build_optimizers(
     tags = {
         "G1": "soap",
         "G2": "muon",
-        "G3a": "embedding",
+        **{role: role for role in recipe if role.startswith("G3")},
         "G3b": "dense",
         "G4a": "router",
         "G4b": "values",
@@ -455,13 +521,15 @@ def build_optimizers(
     for name, p in model.named_parameters():
         if p.requires_grad:
             role = declared[p] if p in declared else _role(name, p, p in sparse)
+            if role == "dense":
+                role = dense_group(name)
             if role == "values" and name.endswith(("keys_1", "keys_2")):
                 role = "keys"
             roles[role, inserted is not None and p in inserted].append((name, p))
     dense = {
         p
         for (role, _), items in roles.items()
-        if role in ("embedding", "dense")
+        if role.startswith("G3")
         for _, p in items
     }
     matrices = {
@@ -474,7 +542,7 @@ def build_optimizers(
             ), f"Split dense matrix required: {name}"
         if p in dense:
             assert p not in sparse and not FORBIDDEN.search(name), (
-                f"Forbidden AdEMAMix alias {name}"
+                f"Forbidden dense alias {name}"
             )
     groups: dict[str, list[Group]] = defaultdict(list)
     for (role, is_new), items in roles.items():
@@ -491,27 +559,44 @@ def build_optimizers(
             "wd1": wd,
             "wd2": wd2,
         }
-        if role == "embedding":
-            group.update(alpha=3.0, beta3=0.998)
         if role == "chorus":
             group["chorus"] = True
         groups[key].append(group)
     opts: dict[str, Optimizer] = {}
     if "soap" in groups:
-        opts["soap"] = FullTwoSidedSOAP(groups["soap"])
+        opts["soap"] = FullTwoSidedSOAP(
+            groups["soap"], freq=soap_freq, wd_lr_squared=wd_lr_squared
+        )
     if "muon" in groups:
-        opts["muon"] = NorMuonPolarExpress3D(groups["muon"])
-    if "ademamix" in groups:
-        opts["ademamix"] = SafeDenseAdEMAMix(groups["ademamix"], total_steps)
-    for key in ("router", "aux"):
+        opts["muon"] = NorMuonPolarExpress3D(
+            groups["muon"], cpu_momentum=cpu_momentum, wd_lr_squared=wd_lr_squared
+        )
+    for key in ("router", "aux", "G3a", "G3b_decay", "G3b_nodecay", "G3c_port_a"):
         if key in groups:
             opts[key] = torch.optim.AdamW(
                 groups[key],
                 betas=(0.9, 0.95),
+                eps=1e-8,
                 fused=groups[key][0]["params"][0].is_cuda,
             )
     if "rowadam" in groups:
-        opts["rowadam"] = RowAdamINT8Sparse(groups["rowadam"])
+        opts["rowadam"] = RowAdamINT8Sparse(
+            groups["rowadam"],
+            engram_wd_zero=engram_wd_zero,
+            chorus_lr_mult=chorus_lr_mult,
+        )
+    if max_emb_row_norm is not None:
+        emb = next(
+            m.get_input_embeddings().weight
+            for m in model.modules()
+            if hasattr(m, "get_input_embeddings")
+        )
+
+        @torch.no_grad()
+        def guard_embedding(opt: Optimizer, args: tuple, kwargs: dict) -> None:
+            emb.renorm_(2, 0, max_emb_row_norm)
+
+        opts["G3a"].register_step_post_hook(guard_embedding)
     assigned = [
         p for opt in opts.values() for g in opt.param_groups for p in g["params"]
     ]
@@ -533,10 +618,22 @@ def _floating_state(model: nn.Module) -> dict[str, Tensor]:
     }
 
 
+def _teacher_kl(student_logits: Tensor, teacher_logits: Tensor) -> Tensor:
+    student = (student_logits.float() / 1.5).log_softmax(-1)
+    banned = student.isneginf()
+    teacher = (teacher_logits.float() / 1.5).masked_fill(banned, -torch.inf).softmax(-1)
+    return F.kl_div(student.masked_fill(banned, 0.0), teacher, reduction="none").sum(-1)
+
+
 class WSDSCooldownSoupAndEMA:
     """Update after each step. Fold the three snapshots into one running sum."""
 
-    def __init__(self, golfo: bool = False):
+    def __init__(
+        self, golfo: bool = False, *, cpu_offload: bool = True, fast_ema: bool = False
+    ):
+        self.fast_ema = fast_ema
+        self.step = 0
+        self.cpu_offload = cpu_offload
         self.batches = (32, 64, 96) if golfo else (24, 48, 64)
         self.ema: dict[str, Tensor] = {}
         self.snapshots: dict[str, Tensor] = {}
@@ -568,6 +665,10 @@ class WSDSCooldownSoupAndEMA:
                 group["lr"] = group["base_lr"] * scale
                 if group.get("inserted"):
                     group["lr"] *= growth_scale
+                if getattr(opt, "wd_lr_squared", False):
+                    group["weight_decay"] *= scale * (
+                        growth_scale if group.get("inserted") else 1.0
+                    )
                 if group.get("chorus"):
                     group["lr"] *= min(1.0, max(0.0, (u - 0.015) / 0.015))
         if u >= 0.98:
@@ -579,6 +680,8 @@ class WSDSCooldownSoupAndEMA:
     def update(self, model: nn.Module, u: float) -> None:
         if u < 0.8:
             return
+        self.step += 1
+        rate = max(10 / (self.step + 9), 0.002) if self.fast_ema else 0.005
         state = _floating_state(model)
         weight = sum(
             w
@@ -586,21 +689,22 @@ class WSDSCooldownSoupAndEMA:
             if self.progress < at <= u
         )
         for name, value in state.items():
-            current = value.float()
+            current = value.cpu().float() if self.cpu_offload else value.float()
             if name not in self.ema:
                 self.ema[name] = current.clone()
                 self.snapshots[name] = current * weight
             else:
-                self.ema[name].lerp_(current, 0.005)
+                self.ema[name].add_((current - self.ema[name]) * rate)
                 if weight:
-                    self.snapshots[name].add_(current, alpha=weight)
+                    self.snapshots[name].add_(current * weight)
         self.progress = u
 
     @torch.no_grad()
     def teacher(self, model: nn.Module, *args: Any, **kwargs: Any) -> Any:
         modes = {module: module.training for module in model.modules()}
         checkpointing = getattr(model, "gradient_checkpointing", None)
-        state = {k: self.ema[k].to(v) for k, v in _floating_state(model).items()}
+        state = _floating_state(model)
+        originals: dict[str, Tensor] = {}
         try:
             if checkpointing is not None:
                 model.gradient_checkpointing = False
@@ -609,8 +713,17 @@ class WSDSCooldownSoupAndEMA:
                 if hasattr(module, "_tiled"):
                     # Avoid 64-row padding without enabling dropout or BN in children.
                     module.training = True
-            return torch.func.functional_call(model, state, args, kwargs)
+            if self.cpu_offload:
+                # Swap in place between graphs. A second model would defeat offload.
+                for name, value in state.items():
+                    originals[name] = value.to("cpu", copy=True)
+                    value.copy_(self.ema[name].to(dtype=value.dtype))
+                return model(*args, **kwargs)
+            weights = {k: self.ema[k].to(v) for k, v in state.items()}
+            return torch.func.functional_call(model, weights, args, kwargs)
         finally:
+            for name, original in originals.items():
+                state[name].copy_(original)
             if checkpointing is not None:
                 model.gradient_checkpointing = checkpointing
             for module, training in modes.items():
@@ -620,33 +733,40 @@ class WSDSCooldownSoupAndEMA:
     def distill(student_logits: Tensor, teacher_logits: Tensor, u: float) -> Tensor:
         if u < 0.82 or u >= 0.97:
             return student_logits.new_zeros(())
-        temperature = 1.5
-        student = (student_logits.float() / temperature).log_softmax(-1)
-        banned = student.isneginf()
-        teacher = (
-            (teacher_logits.detach().float() / temperature)
-            .masked_fill(banned, -torch.inf)
-            .softmax(-1)
-        )
-        student = student.masked_fill(banned, 0.0)
-        return (
-            (0.97 - u)
-            * temperature**2
-            * F.kl_div(student, teacher, reduction="none").sum(-1).mean()
-        )
+        # Keep only BF16 logits across backward, including for masked targets.
+        x = student_logits.reshape(-1, student_logits.size(-1))
+        y = teacher_logits.detach().reshape_as(x)
+        if len(x) <= 256:
+            kl = _teacher_kl(x, y)
+        else:
+            kl = torch.cat(
+                [
+                    checkpoint(
+                        _teacher_kl, s, t, use_reentrant=False, preserve_rng_state=False
+                    )
+                    for s, t in zip(x.split(256), y.split(256), strict=True)
+                ]
+            )
+        return (0.97 - u) * 1.5**2 * kl.mean()
 
     @torch.no_grad()
     def apply_soup(self, model: nn.Module) -> None:
         assert self.progress >= 0.95, "Missing cooldown snapshots"
         for name, value in _floating_state(model).items():
-            value.copy_(
-                value.float() * 0.45 + self.ema[name] * 0.25 + self.snapshots[name]
-            )
+            current = value.cpu().float() if self.cpu_offload else value.float()
+            mixed = current * 0.45 + self.ema[name] * 0.25 + self.snapshots[name]
+            value.copy_(mixed.to(dtype=value.dtype))
 
     def state_dict(self) -> dict:
-        return {"ema": self.ema, "snapshots": self.snapshots, "progress": self.progress}
+        return {
+            "ema": self.ema,
+            "snapshots": self.snapshots,
+            "progress": self.progress,
+            "step": self.step,
+        }
 
     def load_state_dict(self, state: dict) -> None:
+        self.step = state.get("step", 0)
         self.ema, self.snapshots, self.progress = (
             state["ema"],
             state["snapshots"],

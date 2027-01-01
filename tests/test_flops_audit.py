@@ -8,8 +8,11 @@ from quijote_x.flops_audit import audit_phase, integrate
 from quijote_x.modeling_quijote_x import QuijoteXForCausalLM
 
 
-def test_streamed_counter_matches_end_to_end_minus_variable_expert_work():
-    config = QuijoteXConfig.tiny_smoke(phase_a=True)
+@pytest.mark.parametrize("phase_a", [True, False])
+def test_streamed_counter_matches_end_to_end_minus_variable_expert_work(phase_a):
+    from train.flops import Profile, audit
+
+    config = QuijoteXConfig.tiny_smoke(phase_a=phase_a)
     length = 17
     phase = audit_phase(config, length)
     model = QuijoteXForCausalLM(config).train()
@@ -21,6 +24,10 @@ def test_streamed_counter_matches_end_to_end_minus_variable_expert_work():
         for layer, experts in zip(model.layers, config.expert_counts, strict=True)
         if experts
     )
+    profile = Profile.from_model(model, length)
+    assert profile.count(model, 1) == counter.get_total_flops()
+    check = audit(model, tokens, profile)
+    assert check["fcm"] == check["analytical"]
     one_pair = 6 * 3 * config.l_lat * config.m_exp
     assert phase.parameters == sum(p.numel() for p in model.parameters())
     assert sum(phase.parameter_groups.values()) == phase.parameters

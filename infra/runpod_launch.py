@@ -101,6 +101,7 @@ def plan(track: str = "mini", *, rung: str | None = None) -> str:
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 out=
+HF_REPO=${{HF_REPO:-quijote-x-{target}}}
 cleanup() {{
   local status=$?
   trap - EXIT

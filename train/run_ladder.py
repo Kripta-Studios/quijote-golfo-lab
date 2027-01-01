@@ -19,6 +19,15 @@ if TYPE_CHECKING:
 
 
 class Rung(StrEnum):
+    P30M_V2_SOTA = "p30m_v2_sota"
+    P30M_V2_SOTA_M2 = "p30m_v2_sota_m2"
+    P30M_V2_SOTA_UPLOOP = "p30m_v2_sota_uploop"
+    P30M_M0 = "p30m_m0"
+    P30M_M1 = "p30m_m1"
+    P30M_M2 = "p30m_m2"
+    P30M_M3 = "p30m_m3"
+    P30M_M4 = "p30m_m4"
+    P50M_WIN_EP2 = "p50m_win_ep2"
     P100K_BASE = "p100k_base"
     P100K_FULL = "p100k_full"
     P100K_NO_HTSS = "p100k_no_htss"
@@ -51,6 +60,15 @@ class Recipe:
     fm: bool
     distalign: bool
     uploop: bool
+    raw_rho: bool = False
+
+    @property
+    def local(self) -> bool:
+        return self.rung.startswith(("p30m_", "p50m_"))
+
+    @property
+    def v2(self) -> bool:
+        return self.rung.startswith("p30m_v2_sota")
 
     @property
     def track(self) -> str:
@@ -59,6 +77,26 @@ class Recipe:
     def models(self) -> tuple[QuijoteXConfig, QuijoteXConfig | None]:
         from quijote_x import QuijoteXConfig as Q
 
+        if self.local:
+            features = (
+                {
+                    "use_attn_sink": True,
+                    "partial_rotary_factor": 0.5,
+                    "rope_theta_swa": 4000.0,
+                    "clb_mode": "mhc_lite",
+                    "moe_affinity": "sqrt_softplus",
+                    "hash_route_layers": 1,
+                    "engram_v2": True,
+                    "segmented_attn": True,
+                }
+                if self.v2
+                else {}
+            )
+            if self.uploop:
+                return Q.proxy_phase_a_12l(**features), Q.proxy_final_20l(**features)
+            return Q.proxy_p100k(
+                use_chorus=self.ppmi, use_ultramem=self.ppmi, **features
+            ), None
         if self.rung == Rung.GOLFO:
             return Q.golfo_phase_a(), Q.golfo_final()
         if self.uploop:
@@ -70,6 +108,59 @@ class Recipe:
     def training(self, microbatch: int, seed: int) -> tuple[Config, int]:
         from train.planning import config_from_audit
 
+        if self.local:
+            import torch
+
+            from quijote_x import QuijoteXForCausalLM
+            from train.flops import Profile
+            from train.planning import Config, Costs
+
+            final_run = self.rung == Rung.P50M_WIN_EP2
+
+            def price(config: QuijoteXConfig) -> tuple[int, Costs, int]:
+                with torch.device("meta"):
+                    model = QuijoteXForCausalLM(config)
+                p = Profile.from_model(model, 1000)
+                # The fixed-token repeat run projects 85% real routes. The
+                # live counter enforces its hard cap independently.
+                base = (
+                    p.fixed + p.pair * p.max_pairs * (85 if final_run else 100) // 100
+                )
+                costs = Costs(
+                    base,
+                    base // 60 if self.htss else 0,
+                    base // 120 if self.cpl else 0,
+                    base // 3,
+                )
+                return sum(v.numel() for v in model.parameters()), costs, p.active
+
+            initial, final = self.models()
+            count, a, active_a = price(initial)
+            _, b, active_b = price(final) if final else (count, a, active_a)
+            return Config(
+                budget=16_400_000_000_000_000 if final_run else 9_840_000_000_000_000,
+                costs=b,
+                active_params=active_b,
+                microbatch=microbatch,
+                seed=seed,
+                uploop_enabled=self.uploop,
+                phase_a_costs=a if final else None,
+                phase_a_active_params=active_a if final else None,
+                total_rows=self.total_rows,
+                batch_size=48,
+                htss=self.htss,
+                cpl=self.cpl,
+                anti_mem=final_run,
+                bias_freeze_u=0.92 if self.v2 else 0.95,
+                engram_wd_zero=self.v2,
+                chorus_lr_mult=3.0 if self.v2 else 1.0,
+                max_emb_row_norm=3.0 if self.v2 else None,
+                wd_lr_squared=self.v2,
+                fast_ema=self.v2,
+                log_num_zeros=self.v2,
+                ep2_dropout=final_run,
+                rung=self.rung.value,
+            ), count
         if self.uploop:
             path = (
                 Path(__file__).resolve().parents[1]
@@ -119,8 +210,42 @@ class Recipe:
         ), count
 
 
-def recipe(rung: Rung) -> Recipe:
+def recipe(rung: Rung, *, parent: str | None = None, growth: bool = False) -> Recipe:
     """Proxy interventions never load tables or statistics fitted on the validation rows."""
+    if rung.startswith("p30m_v2_sota"):
+        return Recipe(
+            rung,
+            100000,
+            None,
+            bpe=False,
+            htss=rung == Rung.P30M_V2_SOTA_M2,
+            cpl=False,
+            ep2_dropout=False,
+            ppmi=True,
+            fm=False,
+            distalign=False,
+            uploop=rung == Rung.P30M_V2_SOTA_UPLOOP,
+        )
+    if rung.startswith(("p30m_", "p50m_")):
+        repeat = rung == Rung.P50M_WIN_EP2
+        up = rung == Rung.P30M_M4 or (repeat and growth)
+        base = (parent or "m2") if repeat or up else rung.value[-2:]
+        if base not in ("m0", "m1", "m2", "m3") or (up and base not in ("m2", "m3")):
+            raise ValueError("Invalid parent recipe")
+        return Recipe(
+            rung,
+            27300 if repeat else 100000,
+            50000 if repeat else None,
+            bpe=False,
+            htss=base in ("m2", "m3"),
+            cpl=base in ("m2", "m3"),
+            ep2_dropout=repeat,
+            ppmi=base != "m0",
+            fm=base == "m3",
+            distalign=base == "m3",
+            uploop=up,
+            raw_rho=base == "m3",
+        )
     proxy = rung.value.startswith("p100k_")
     base = rung == Rung.P100K_BASE
     joint = rung in (Rung.M2, Rung.M3, Rung.M4, Rung.GOLFO)
@@ -203,15 +328,23 @@ class Inputs:
             relative = (
                 Path("artifacts/quijote_x") / f"ppmi_svd_{spec.track}.safetensors"
             )
+            if spec.local:
+                relative = Path("artifacts/quijote_x/ppmi_svd_proxy100k.safetensors")
             ppmi = root / relative
             for folder in (
                 Path(__file__).resolve().parents[1],
                 root / "worktrees/wt-quijote-x-arch",
             ):
-                if not ppmi.is_file() and (folder / relative).is_file():
+                if (
+                    not spec.local
+                    and not ppmi.is_file()
+                    and (folder / relative).is_file()
+                ):
                     ppmi = folder / relative
         golfo = spec.rung == Rung.GOLFO
         name = "golfo_2m_distalign.npz" if golfo else "minigolfo_500k_distalign.npz"
+        if spec.local:
+            name = "proxy_100k_distalign.npz"
         return cls(
             shard_paths(root / "datos/data", golfo),
             root / "parametro-golfo/tokenizer/spanislm-16k-baseline/tokenizer.json",
@@ -242,20 +375,32 @@ def run(
     if len(source) != len(inputs.shards) * 500_000:
         raise ValueError("Expected 500,000 rows per train shard")
     rows = (
-        ParquetRows(inputs.shards, limit=spec.train_rows) if spec.total_rows else source
+        ParquetRows(inputs.shards, limit=spec.train_rows)
+        if spec.total_rows or spec.local
+        else source
     )
     alignment = (
         Alignment.load(inputs.alignment)
         if inputs.alignment
         else Alignment.neutral(len(rows))
     )
+    if spec.local and inputs.alignment:
+        if len(alignment) != 100000:
+            raise ValueError("Expected 100k proxy fit")
+        alignment = alignment.prefix(len(rows))
     if len(alignment) != len(rows):
         raise ValueError("Alignment and training row counts differ")
     dfa = load_dfa(inputs.phase0 / "bpe_product_dfa.safetensors") if spec.bpe else None
     sizes = byte_lengths(inputs.tokenizer)
     counts = rows.unigrams(len(sizes)) if cfg.htss else torch.ones_like(sizes)
     fm = PrefixReference.raw(rows, inputs.phase0) if spec.fm else None
-    reference = PrefixReference.build(rows, alignment) if spec.distalign else None
+    reference = (
+        fm
+        if spec.raw_rho
+        else PrefixReference.build(rows, alignment)
+        if spec.distalign
+        else None
+    )
     initial, final = spec.models()
     torch.random.default_generator.manual_seed(cfg.seed)
     model = initialize_model(
@@ -263,6 +408,8 @@ def run(
     )
 
     with gpu_lock(inputs.phase0.parent / "gpu.lock"):
+        if cfg.vram_fraction:
+            torch.cuda.set_per_process_memory_fraction(cfg.vram_fraction)
         torch.cuda.manual_seed(cfg.seed)
         trainer = Trainer(
             model.cuda(),
@@ -275,10 +422,10 @@ def run(
             tokenizer=inputs.tokenizer,
             config_final=final,
             canonical=dfa.cuda().get_valid_mask if dfa is not None else None,
-            fm=fm,
+            fm=None if spec.raw_rho else fm,
             reference=reference,
         )
-        if spec.total_rows:
+        if spec.total_rows and not spec.local:
             from functools import partial
 
             count = (
@@ -320,14 +467,40 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Print the resolved plan without loading data, weights, or CUDA",
     )
+    from train.train_quijote import runtime_config, runtime_options
+
+    runtime_options(parser)
+    parser.add_argument("--parent", choices=("m0", "m1", "m2", "m3"))
+    parser.add_argument("--cpl", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--growth", action="store_true")
+    parser.add_argument("--winning-parent", choices=("m0", "m1", "m2", "m3"))
     args = parser.parse_args(argv)
     if args.max_steps is not None and args.max_steps < 1:
         parser.error("--max-steps must be positive")
     from quijote_x.gpu_lock import find_lab_root
 
-    spec = recipe(args.rung)
+    spec = recipe(args.rung, parent=args.parent, growth=args.growth)
+    if args.cpl is not None:
+        if args.cpl and not spec.cpl and spec.rung != Rung.P30M_V2_SOTA_M2:
+            parser.error("Optional CPL requires the v2 M2 rung")
+        spec = replace(spec, cpl=args.cpl)
+    if args.winning_parent:
+        if (
+            spec.rung not in (Rung.M0, Rung.M1, Rung.M2, Rung.M3, Rung.M4)
+            or (spec.rung != Rung.M4 and args.winning_parent != spec.rung.value)
+            or (spec.rung == Rung.M4 and args.winning_parent not in ("m2", "m3"))
+        ):
+            parser.error("Winner and parent do not match")
+        spec = replace(
+            spec,
+            bpe=False,
+            distalign=args.winning_parent == "m3",
+            fm=args.winning_parent == "m3",
+            raw_rho=args.winning_parent == "m3",
+        )
     inputs = Inputs.resolve(spec, args.root or find_lab_root())
     cfg, count = spec.training(args.microbatch, args.seed)
+    cfg = runtime_config(cfg, args)
     if args.dry_run:
         import numpy as np
         import torch
@@ -373,7 +546,7 @@ def main(argv: list[str] | None = None) -> None:
             if initial.use_chorus
             else 0,
             "validation_rows": [VAL_START, VAL_START + VAL_ROWS - 1]
-            if spec.total_rows
+            if spec.total_rows or spec.local
             else None,
         }
     else:

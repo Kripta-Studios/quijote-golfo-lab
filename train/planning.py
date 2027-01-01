@@ -48,9 +48,39 @@ class Config:
     anti_mem: bool = True
     ep2_dropout: bool = True
     rung: str = ""
+    grad_ckpt: bool = True
+    soap_freq: int = 10
+    vram_fraction: float | None = None
+    cpu_offload: bool | None = None
+    flop_audit_every: int = 0
+    bias_freeze_u: float = 0.95
+    engram_wd_zero: bool = False
+    chorus_lr_mult: float = 1.0
+    wd_lr_squared: bool = False
+    max_emb_row_norm: float | None = None
+    fast_ema: bool = False
+    ep2_mem_dropout: float = 0.0
+    lexical_blanking: float = 0.0
+    conf_reweight: bool = False
+    log_num_zeros: bool = False
+
+    def __post_init__(self) -> None:
+        if not all(
+            0 <= p <= 1
+            for p in (self.bias_freeze_u, self.ep2_mem_dropout, self.lexical_blanking)
+        ):
+            raise ValueError("Invalid training fraction")
+        if not self.chorus_lr_mult > 0 or (
+            self.max_emb_row_norm is not None and not self.max_emb_row_norm > 0
+        ):
+            raise ValueError(
+                "Expected positive Chorus LR multiplier and embedding norm bound"
+            )
 
     @property
     def limit(self) -> int:
+        if self.rung.startswith(("p30m_", "p50m_")):
+            return self.budget
         cap = 1_194_000_000_000_000_000 if self.golfo else 298_900_000_000_000_000
         return min(cap, self.budget * 9965 // 10000)
 
