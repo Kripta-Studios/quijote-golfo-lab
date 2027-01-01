@@ -45,7 +45,8 @@ def test_partition_ties_and_freeze():
     assert len(assignments) == len({p for p in model.parameters() if p.requires_grad})
     by_param = dict(assignments)
     assert by_param[model.ultramem.query.weight] == "soap"
-    assert by_param[model.emb.weight] == by_param[model.query_bn.bias] == "ademamix"
+    assert by_param[model.emb.weight] == "G3a"
+    assert by_param[model.query_bn.bias] == "G3b_nodecay"
     assert by_param[model.router.bias] == by_param[model.router.weight] == "router"
     assert by_param[model.experts] == "muon"
     assert (
@@ -83,7 +84,7 @@ def test_group_contract_owns_auxiliary_roles_and_rejects_fused_qkv():
 
     model = Model()
     opts = build_optimizers(model, total_steps=100)
-    assert opts["ademamix"].param_groups[0]["params"][0] is model.coefficients
+    assert opts["G3b_decay"].param_groups[0]["params"][0] is model.coefficients
     assert opts["soap"].param_groups[0]["params"][0] is model.W_q.weight
     model.qkv = model.W_q
     with pytest.raises(AssertionError, match="qkv"):

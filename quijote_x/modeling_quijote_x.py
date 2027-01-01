@@ -19,6 +19,19 @@ from .config import QuijoteXConfig
 from .tri_sparse import TriSparseBlock
 
 
+def dense_group(name: str) -> str:
+    """Assign dense parameters outside the matrix and embedding optimizers."""
+    _, _, leaf = name.rpartition(".")
+    parent = name.split(".")[-2] if "." in name else ""
+    if leaf == "a":
+        return "G3c_port_a"
+    if leaf in ("bias", "beta") or (
+        leaf == "weight" and ("norm" in parent or "bn" in parent)
+    ):
+        return "G3b_nodecay"
+    return "G3b_decay"
+
+
 @dataclass
 class QuijoteXOutput(CausalLMOutput):
     hidden_cpl: Tensor | None = None
@@ -137,7 +150,20 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
         self.lm_head = value
 
     def get_optimizer_param_groups(self) -> dict[str, list[nn.Parameter]]:
-        groups = {k: [] for k in ("G1", "G2", "G3a", "G3b", "G4a", "G4b", "G4c")}
+        groups = {
+            k: []
+            for k in (
+                "G1",
+                "G2",
+                "G3a",
+                "G3b_decay",
+                "G3b_nodecay",
+                "G3c_port_a",
+                "G4a",
+                "G4b",
+                "G4c",
+            )
+        }
         dense = {m.weight for m in self.modules() if isinstance(m, nn.Linear)}
         for name, p in self.named_parameters():
             if name in {"emb.weight", "lm_head.weight"} or name.endswith(".ple.weight"):
@@ -168,7 +194,7 @@ class QuijoteXForCausalLM(PreTrainedModel, GenerationMixin):
                         "experts.",
                     )
                 ), name
-                tag = "G3b"
+                tag = dense_group(name)
             groups[tag].append(p)
         assigned = [p for group in groups.values() for p in group]
         assert len(assigned) == len(set(assigned)) and set(assigned) == set(

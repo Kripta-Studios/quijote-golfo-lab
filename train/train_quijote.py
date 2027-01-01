@@ -44,7 +44,7 @@ from train.telemetry import (
     Dashboard,
     grad_norm,
     gradient_cosine,
-    gradients,
+    parameter_grad_norm,
     step_optimizer,
     write_metrics,
 )
@@ -127,16 +127,25 @@ def clipped_step(
         for group, rate in rates:
             group["lr"] = rate * 0.25
         for name, opt in opts.items():
-            limit = 0.25 if emergency else 0.5 if name == "router" else 1.0
-            params = gradients(opt)
-            if any(p.grad.is_sparse for p in params):
-                # Native clip_grad_norm_ lacks COO support. Use the same
-                # coefficient with the coalesced, FP32 pre-clip norm.
-                scale = (limit / (norms[name] + 1e-6)).clamp(max=1.0)
-                for p in params:
-                    p.grad.mul_(scale)
-            else:
-                torch.nn.utils.clip_grad_norm_(params, limit, error_if_nonfinite=True)
+            limit = 0.25 if emergency else {"router": 0.5, "soap": 5.0}.get(name, 1.0)
+            for group in opt.param_groups:
+                params = [p for p in group["params"] if p.grad is not None]
+                if not params:
+                    continue
+                if any(p.grad.is_sparse for p in params):
+                    # Native clipping lacks COO support. Coalesce before measuring.
+                    norm = (
+                        norms[name]
+                        if len(opt.param_groups) == 1
+                        else parameter_grad_norm(params)
+                    )
+                    scale = (limit / (norm + 1e-6)).clamp(max=1.0)
+                    for p in params:
+                        p.grad.mul_(scale)
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        params, limit, error_if_nonfinite=True
+                    )
         yield
     finally:
         for group, rate in rates:
@@ -673,6 +682,19 @@ class Trainer:
             "components": losses.tolist() if finite else None,
             "grad_cos_aux_ntp": cosine if finite else None,
             "grad_norm": {k: float(v) if finite else None for k, v in norms.items()},
+            "param_abs_max": {
+                name: float(
+                    torch.stack(
+                        [
+                            torch.linalg.vector_norm(p.detach(), ord=float("inf"))
+                            for group in opt.param_groups
+                            for p in group["params"]
+                        ]
+                    ).max()
+                )
+                for name, opt in self.opts.items()
+                if name.startswith("G3")
+            },
             "rel_step": relative,
             "soap_cond": float(self.opts["soap"].soap_cond)
             if "soap" in self.opts
@@ -719,6 +741,11 @@ class Trainer:
                 if cfg.rung == "p50m_win_ep2":
                     export(self.net.model, self.output / "pre_soup", self.tokenizer)
                 self.schedule.apply_soup(self.net.model)
+                if cfg.rung.startswith(("p30m_", "p50m_")):
+                    # Only the terminal checkpoint has consumed both FP32 banks.
+                    # Retain model, optimizer and counters for post-run forensics.
+                    self.schedule.ema.clear()
+                    self.schedule.snapshots.clear()
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
                 write_metrics(

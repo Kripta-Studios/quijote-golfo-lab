@@ -24,7 +24,8 @@ def test_baseline() -> None:
 def test_local_recipes() -> None:
     for i in range(5):
         spec = recipe(Rung(f"p30m_m{i}"))
-        assert spec.ppmi == spec.bpe == (i > 0)
+        assert spec.ppmi == (i > 0)
+        assert not spec.bpe
         assert spec.htss == spec.cpl == (i >= 2)
         assert spec.distalign == spec.fm == (i == 3)
         cfg, _ = spec.training(4, 101)
@@ -38,8 +39,25 @@ def test_local_recipes() -> None:
     for parent in ("m0", "m1", "m2", "m3"):
         spec = recipe(Rung.P50M_WIN_EP2, parent=parent, growth=parent == "m3")
         cfg, _ = spec.training(4, 101)
+        assert not spec.bpe
         assert cfg.anti_mem and cfg.ep2_dropout and spec.train_rows == 27300
         assert sum(s.size for s in training_plan(cfg, np.ones(1))) == 50000
+
+
+def test_full_m1_ports_and_all_ple_embeddings_are_isolated() -> None:
+    from quijote_x import QuijoteXForCausalLM
+    from train.hybrid_optim import build_optimizers
+
+    with torch.device("meta"):
+        model = QuijoteXForCausalLM(recipe(Rung.P30M_M1).models()[0])
+        opts = build_optimizers(model, total_steps=626)
+    ports = opts["G3c_port_a"].param_groups[0]
+    assert len(ports["params"]) == 36
+    assert all(name.endswith("_port.a") for name in ports["param_names"])
+    assert set(opts["G3a"].param_groups[0]["param_names"]) == {
+        "emb.weight",
+        *(f"layers.{i}.ple.weight" for i in range(1, 18)),
+    }
 
 
 def test_paired() -> None:
@@ -75,7 +93,7 @@ def test_relative_update() -> None:
 
 def test_gate_is_strict() -> None:
     data = {
-        "tokens_per_s": 3400,
+        "tokens_per_s": 3800,
         "peak_reserved": 10499999999,
         "skips": 0,
         "nonfinite": 0,
@@ -85,7 +103,7 @@ def test_gate_is_strict() -> None:
     }
     assert gate(data)
     for k, v in {
-        "tokens_per_s": 3399,
+        "tokens_per_s": 3799,
         "peak_reserved": 10500000000,
         "skips": 1,
         "nonfinite": 1,
@@ -169,6 +187,11 @@ def test_selection_uses_passed_pillars() -> None:
     assert result["parent"] == "m3" and result["winner"] == "m4"
     assert decisions(scores, metrics, 0.04)["winner"] == "m3"
     metrics[3][0]["grad_cos_aux_ntp"] = -0.06
-    assert decisions(scores, metrics, 0.02)["winner"] == "m1"
+    failed = decisions(scores, metrics, 0.02)
+    assert failed["winner"] == "m1" and failed["drop_cpl"]
+    assert not result["drop_cpl"]
+    assert decisions(scores[:3], metrics[:3], None)["check_m0"] is False
+    close = [*scores[:2], dict(scores[2], weighted=1.948)]
+    assert decisions(close, metrics[:3], None)["check_m0"]
     metrics[1][0]["dead_experts_cnt"] = 1
     assert decisions(scores, metrics, 0.02)["winner"] is None

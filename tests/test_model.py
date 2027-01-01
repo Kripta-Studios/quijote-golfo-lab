@@ -99,7 +99,17 @@ def test_backward_checkpoint_and_groups(model):
     assert model.layers[2].sparse.ultramem.bn_1.num_batches_tracked.item() == 1
     assert model.emb.weight.grad.isfinite().all()
     groups = model.get_optimizer_param_groups()
-    assert set(groups) == {"G1", "G2", "G3a", "G3b", "G4a", "G4b", "G4c"}
+    assert set(groups) == {
+        "G1",
+        "G2",
+        "G3a",
+        "G3b_decay",
+        "G3b_nodecay",
+        "G3c_port_a",
+        "G4a",
+        "G4b",
+        "G4c",
+    }
     params = [p for group in groups.values() for p in group]
     assert len(params) == len(set(params)) == len(list(model.parameters()))
     assert set(groups["G3a"]) == {
@@ -109,7 +119,11 @@ def test_backward_checkpoint_and_groups(model):
     embeddings = {
         m.weight for m in model.modules() if isinstance(m, torch.nn.Embedding)
     }
-    assert embeddings.isdisjoint(groups["G3b"])
+    for tag in ("G3b_decay", "G3b_nodecay", "G3c_port_a"):
+        assert embeddings.isdisjoint(groups[tag])
+    assert set(groups["G3c_port_a"]) == {
+        p for name, p in model.named_parameters() if name.endswith("_port.a")
+    }
     block = model.layers[2].sparse
     expected = {
         "G1": (
@@ -119,8 +133,15 @@ def test_backward_checkpoint_and_groups(model):
             model.bilinear.W_vocab.weight,
         ),
         "G2": tuple(block.moe.experts.parameters()),
-        "G3b": (
+        "G3b_nodecay": (
             block.ultramem.bn_1.weight,
+            block.ultramem.bn_1.bias,
+            model.layers[0].attn_port.beta,
+            model.layers[0].attn_port.norm.weight,
+        ),
+        "G3b_decay": (
+            model.layers[0].attention.canon.weight,
+            model.injectors["0"].conv.weight,
             block.ultramem.eta_mem,
             block.moe.constant,
             model.layers[0].ffn.knots,

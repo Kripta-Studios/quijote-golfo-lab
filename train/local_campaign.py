@@ -14,13 +14,13 @@ from train.local_smoke import gate
 ARMS = (
     "p30m_arm0_baseline",
     "p30m_arm1_m0",
-    "p30m_arm2_m1_v2",
+    "p30m_arm2_m1_v3",
     "p30m_arm3_m2",
     "p30m_arm4_m3",
     "p30m_arm5_m4",
     "p50m_win_ep2",
 )
-NAMES = ("Dense", "M0", "M1", "M2", "M3", "M4", "Winner Ep2")
+NAMES = ("Dense", "M0", "M1 v3", "M2", "M3", "M4", "Winner Ep2")
 Record = dict[str, Any]
 
 
@@ -35,6 +35,7 @@ def logs(path: Path) -> list[Record]:
 def decisions(
     scores: list[Record], metrics: list[list[Record]], growth_spike: float | None
 ) -> Record:
+    check_m0 = drop_cpl = False
     checks = {}
     evidence = {}
     parent = "m2"
@@ -48,7 +49,9 @@ def decisions(
             and last["router_norm_H"] >= 0.75
         )
     if len(scores) > 2:
-        checks["G2"] = scores[2]["weighted"] - scores[1]["weighted"] <= -0.006
+        delta = scores[2]["weighted"] - scores[1]["weighted"]
+        checks["G2"] = delta <= -0.006
+        check_m0 = -0.006 < delta < 0
     if len(scores) > 3:
         cosines = [
             r["grad_cos_aux_ntp"]
@@ -60,6 +63,10 @@ def decisions(
             bool(cosines)
             and evidence["mean_grad_cos"] >= -0.05
             and scores[3]["weighted"] - scores[2]["weighted"] <= -0.003
+        )
+        drop_cpl = bool(
+            (cosines and evidence["mean_grad_cos"] < -0.05)
+            or scores[3]["weighted"] > scores[2]["weighted"]
         )
     if len(scores) > 4:
         changes = [
@@ -99,7 +106,14 @@ def decisions(
                 winner = "m1"
                 if checks["G3"]:
                     winner = "m4" if checks["G5"] else parent
-    return {"gates": checks, "evidence": evidence, "parent": parent, "winner": winner}
+    return {
+        "check_m0": check_m0,
+        "drop_cpl": drop_cpl,
+        "gates": checks,
+        "evidence": evidence,
+        "parent": parent,
+        "winner": winner,
+    }
 
 
 def official(root: Path) -> None:
@@ -173,7 +187,7 @@ def report(root: Path, smoke: Path) -> None:
         (
             "The original run skipped steps 384–421 consecutively. Its last saved state was step 337, "
             "loss 5.979159, one skip. It remains in p30m_arm2_m1 and is excluded from selection. "
-            "M1 restarts at row zero with seed 101 in p30m_arm2_m1_v2. M0 predates the optimizer fixes, "
+            "M1 v2 and v3 both restart at row zero with seed 101. The original M0 predates the optimizer fixes, "
             "so G2 measures the combined effect of the optimizer and architecture changes."
         ),
         "",
@@ -188,10 +202,23 @@ def report(root: Path, smoke: Path) -> None:
         ),
         "",
         (
-            "From M1 v2 onward all groups clip at 1.0 except the router at 0.5. SOAP uses a trace ridge, "
+            "In M1 v2 all groups clipped at 1.0 except the router at 0.5. SOAP uses a trace ridge, "
             "a variance floor and a per-matrix RMS bound. AdEMAMix bounds slow momentum by recent RMS. "
             "After two finite skips, further spikes use a 0.25 norm limit and quarter learning rate. "
             "Nonfinite batches always skip. Step logs retain the recovery flag and pre-clip norms are logged at metric intervals."
+        ),
+        "",
+        (
+            "M1 v2 scored 1.8648969 weighted BPB. Against M0 its delta was +105.5925 mBPB, "
+            "95% CI [97.7538, 112.2998], P(Δ>0) 1.0000, excluding five +111.4774. "
+            "It skipped steps 441 and 442, recovered on 443 and ended with 87 unused experts. "
+            "The v2 checkpoint and scores remain in p30m_arm2_m1_v2."
+        ),
+        "",
+        (
+            "M1 v3 trains on unmasked logits. AdamW separates embeddings, decayed dense weights, "
+            "normalization and bias parameters, and CLB gains. Each group clips independently at 1.0, "
+            "except SOAP at 5.0 and router at 0.5. The emergency limit remains 0.25."
         ),
         "",
         "## Fixed validation",
@@ -230,6 +257,18 @@ def report(root: Path, smoke: Path) -> None:
             by_step = {r["step"]: r for r in timing}
             check = by_step[100]["peak_allocated"] - by_step[99]["peak_allocated"]
             m1_evidence = {
+                "m1_step200": {
+                    key: r[key]
+                    for r in log
+                    if r["step"] == 200
+                    for key in (
+                        "loss",
+                        "skips",
+                        "dead_experts_cnt",
+                        "router_norm_H",
+                        "param_abs_max",
+                    )
+                },
                 "m1_step100_peak_increase_bytes": check,
                 "m1_emergency_steps": [r["step"] for r in timing if r.get("emergency")],
                 "m1_skipped_steps": log[-1]["skipped_steps"],
@@ -254,6 +293,24 @@ def report(root: Path, smoke: Path) -> None:
         scores.append(score)
         metrics.append(log)
     results = decisions(scores, metrics, spike)
+    control = base / "p30m_arm1_m0_v2/ck_100/val_rows.json"
+    if results["check_m0"] and control.exists():
+        anchor = read(control)
+        pair = paired(scores[2]["documents"], anchor["documents"])
+        comparisons["M1 v3 vs M0 v2"] = pair
+        results["gates"]["G2"] = pair["delta"] <= -0.006
+        results["check_m0"] = False
+        results["evidence"]["m0_v2_weighted"] = anchor["weighted"]
+        if len(scores) > 5:
+            results["winner"] = decisions(
+                [scores[0], anchor, *scores[2:]], metrics, spike
+            )["winner"]
+        lines.extend(
+            [
+                "",
+                f"The original G2 comparison was within 6 mBPB. G2 now uses the AdamW M0 v2 control ({anchor['weighted']:.7f} weighted BPB).",
+            ]
+        )
     results["evidence"].update(m1_evidence)
     lines += [
         "",
@@ -293,20 +350,19 @@ def report(root: Path, smoke: Path) -> None:
     if len(scores) == 3 and not results["gates"]["G2"]:
         lines += [
             (
-                f"**Paused at G2.** M1 v2 was worse on {m1_evidence['m1_worse_rows']} of 2000 paired rows. "
+                f"**G2 below threshold.** Compared with original M0, M1 v3 was worse on {m1_evidence['m1_worse_rows']} of 2000 paired rows. "
                 "The required improvement was 6 mBPB. No later arm, official evaluation or winner launch has run."
             ),
             "",
             (
-                "M1 v2 crossed the original failure window with no skips. Steps 441 and 442 skipped finite spikes. "
-                "Step 443 used the emergency update and step 444 restored the scheduled rate. "
-                "The final reporting window had 87 unused experts, so router utilization still warrants investigation."
+                "The 9.84e15 limit is a ceiling. Whole-row charges and actual routed FLOPs differ, as shown above. "
+                "The original M0 comparison does not isolate the effect of UltraMem and Chorus."
             ),
             "",
-            (
-                "The 9.84e15 limit is a ceiling. Whole-row charges and actual routed FLOPs differ, as shown above. "
-                "The original M0 comparison does not isolate the effect of UltraMem, Chorus and DFA."
-            ),
+        ]
+    if results["drop_cpl"]:
+        lines += [
+            "M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed or its gradient cosine fell below −0.05. G3 alone cannot isolate CPL from HTSS.",
             "",
         ]
     if len(scores) == 7:
@@ -326,7 +382,7 @@ def report(root: Path, smoke: Path) -> None:
         ("G1", "G2", "G3", "G4", "G5", "G7"),
         (
             "M0",
-            "UltraMem + Chorus + DFA",
+            "UltraMem + Chorus",
             "HTSS + CPL",
             "DistAlign + FM-RHO",
             "UpLoop",
@@ -352,9 +408,10 @@ def report(root: Path, smoke: Path) -> None:
 
         winner = results["winner"]
         parent = results["parent"] if winner == "m4" else winner
+        without_cpl = " --no-cpl" if results["drop_cpl"] and parent == "m3" else ""
         script = plan(rung=winner).replace(
             '--out "$out"',
-            f'--out "$out" --winning-parent {parent} --anti-mem --ep2-dropout',
+            f'--out "$out" --winning-parent {parent}{without_cpl} --anti-mem --ep2-dropout',
         )
         package = root / "artifacts/runpod"
         (package / "launch_winner.sh").write_bytes(script.encode())

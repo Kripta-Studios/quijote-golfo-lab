@@ -21,7 +21,7 @@ from train.train_quijote import Trainer, byte_lengths, initialize_model
 
 def gate(result: dict) -> bool:
     return (
-        result["tokens_per_s"] >= 3400
+        result["tokens_per_s"] >= 3800
         and result["peak_reserved"] < 10_500_000_000
         and result["skips"] == result["nonfinite"] == 0
         and result["growth_diff"] == 0.0
@@ -39,7 +39,7 @@ def create(root: Path, path: Path, rung: Rung) -> Trainer:
     initial, final = spec.models()
     model = initialize_model(initial, inputs.tokenizer, count, inputs.ppmi_path)
     rows = ParquetRows(inputs.shards, limit=spec.train_rows)
-    dfa = load_dfa(inputs.phase0 / "bpe_product_dfa.safetensors")
+    dfa = load_dfa(inputs.phase0 / "bpe_product_dfa.safetensors") if spec.bpe else None
     return Trainer(
         model.cuda(),
         rows,
@@ -49,7 +49,7 @@ def create(root: Path, path: Path, rung: Rung) -> Trainer:
         cfg,
         path,
         config_final=final,
-        canonical=dfa.cuda().get_valid_mask,
+        canonical=dfa.cuda().get_valid_mask if dfa is not None else None,
     )
 
 

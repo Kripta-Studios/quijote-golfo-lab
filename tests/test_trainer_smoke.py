@@ -307,7 +307,15 @@ def test_train_wrap_resume(tmp_path):
     result = full.run()
     assert result["filas_repetidas"] == result["tokens"] // 8 - rows
     assert result["nonfinite"] == 0
-    assert set(full.opts) == {"soap", "muon", "ademamix", "router", "rowadam"}
+    assert set(full.opts) == {
+        "soap",
+        "muon",
+        "G3a",
+        "G3b_nodecay",
+        "G3b_decay",
+        "router",
+        "rowadam",
+    }
     assert len(list((tmp_path / "full").glob("ck_*/model.safetensors"))) == 5
     assert len(list((tmp_path / "full").glob("ck_*/tokenizer.json"))) == 5
     split = create("split")

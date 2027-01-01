@@ -13,6 +13,8 @@ from torch.nn import functional as F
 from torch.optim import Optimizer
 from torch.utils.checkpoint import checkpoint
 
+from quijote_x.modeling_quijote_x import dense_group
+
 Group = dict[str, Any]
 Params = Iterable[Tensor] | Iterable[Group]
 FORBIDDEN = re.compile("engram|chorus|hash|ultramem|router|moe_bias", re.IGNORECASE)
@@ -430,14 +432,20 @@ def _role(name: str, p: Tensor, sparse: bool) -> str:
         return "chorus"
     if p.ndim == 3 and "experts" in name:
         return "muon"
-    if p.ndim == 2 and leaf in ("emb", "embed_tokens", "wte", "lm_head", "embedding"):
-        return "embedding"
+    if p.ndim == 2 and leaf in (
+        "emb",
+        "ple",
+        "embed_tokens",
+        "wte",
+        "lm_head",
+        "embedding",
+    ):
+        return "G3a"
     if p.ndim == 2 and leaf not in (
         "knots",
         "slopes",
         "copy_scale",
         "constant",
-        "ple",
         "core",
     ):
         return "soap"
@@ -458,8 +466,10 @@ def build_optimizers(
     recipe = {
         "soap": ("soap", 0.0015, 0.0012, 0.10, 0.15),
         "muon": ("muon", 0.018, 0.015, 0.05, 0.12),
-        "embedding": ("ademamix", 0.003, 0.0025, 0.01, 0.02),
-        "dense": ("ademamix", 0.002, 0.0015, 0.0, 0.0),
+        "G3a": ("G3a", 0.003, 0.003, 0.01, 0.01),
+        "G3b_decay": ("G3b_decay", 0.002, 0.002, 0.01, 0.01),
+        "G3b_nodecay": ("G3b_nodecay", 0.002, 0.002, 0.0, 0.0),
+        "G3c_port_a": ("G3c_port_a", 0.002, 0.002, 0.0, 0.0),
         "aux": ("aux", 0.002, 0.0015, 0.0, 0.0),
         "router": ("router", 0.001, 0.0008, 0.01, 0.05),
         "keys": ("rowadam", 0.002, 0.0015, 0.0, 0.0),
@@ -475,7 +485,7 @@ def build_optimizers(
     tags = {
         "G1": "soap",
         "G2": "muon",
-        "G3a": "embedding",
+        **{role: role for role in recipe if role.startswith("G3")},
         "G3b": "dense",
         "G4a": "router",
         "G4b": "values",
@@ -493,13 +503,15 @@ def build_optimizers(
     for name, p in model.named_parameters():
         if p.requires_grad:
             role = declared[p] if p in declared else _role(name, p, p in sparse)
+            if role == "dense":
+                role = dense_group(name)
             if role == "values" and name.endswith(("keys_1", "keys_2")):
                 role = "keys"
             roles[role, inserted is not None and p in inserted].append((name, p))
     dense = {
         p
         for (role, _), items in roles.items()
-        if role in ("embedding", "dense")
+        if role.startswith("G3")
         for _, p in items
     }
     matrices = {
@@ -512,7 +524,7 @@ def build_optimizers(
             ), f"Split dense matrix required: {name}"
         if p in dense:
             assert p not in sparse and not FORBIDDEN.search(name), (
-                f"Forbidden AdEMAMix alias {name}"
+                f"Forbidden dense alias {name}"
             )
     groups: dict[str, list[Group]] = defaultdict(list)
     for (role, is_new), items in roles.items():
@@ -529,8 +541,6 @@ def build_optimizers(
             "wd1": wd,
             "wd2": wd2,
         }
-        if role == "embedding":
-            group.update(alpha=3.0, beta3=0.998)
         if role == "chorus":
             group["chorus"] = True
         groups[key].append(group)
@@ -539,13 +549,12 @@ def build_optimizers(
         opts["soap"] = FullTwoSidedSOAP(groups["soap"], freq=soap_freq)
     if "muon" in groups:
         opts["muon"] = NorMuonPolarExpress3D(groups["muon"], cpu_momentum=cpu_momentum)
-    if "ademamix" in groups:
-        opts["ademamix"] = SafeDenseAdEMAMix(groups["ademamix"], total_steps)
-    for key in ("router", "aux"):
+    for key in ("router", "aux", "G3a", "G3b_decay", "G3b_nodecay", "G3c_port_a"):
         if key in groups:
             opts[key] = torch.optim.AdamW(
                 groups[key],
                 betas=(0.9, 0.95),
+                eps=1e-8,
                 fused=groups[key][0]["params"][0].is_cuda,
             )
     if "rowadam" in groups:

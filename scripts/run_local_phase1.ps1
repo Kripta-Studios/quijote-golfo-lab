@@ -30,7 +30,7 @@ function Save-CampaignReport([string]$Milestone) {
 
 # The Python entrypoints own the lock. Never hold it while waiting for another process.
 Save-CampaignReport 'G0 smoke gate'
-$Arms = @('p30m_arm0_baseline','p30m_arm1_m0','p30m_arm2_m1_v2','p30m_arm3_m2',
+$Arms = @('p30m_arm0_baseline','p30m_arm1_m0','p30m_arm2_m1_v3','p30m_arm3_m2',
           'p30m_arm4_m3','p30m_arm5_m4','p50m_win_ep2')
 for ($i = 0; $i -lt $Arms.Count; $i++) {
     $Out = Join-Path $Train $Arms[$i]
@@ -54,6 +54,9 @@ for ($i = 0; $i -lt $Arms.Count; $i++) {
                     $Extra += @('--parent',$Decision.winner)
                 }
             }
+            if ($Decision.drop_cpl -and ($i -eq 4 -or ($i -eq 5 -and $Decision.parent -eq 'm3'))) {
+                $Extra += '--no-cpl'
+            }
             if (Test-Path -LiteralPath "$Out\resume.pt") { $Extra += '--resume' }
             Invoke-LabModule train.run_ladder --rung $Rung --out $Out --microbatch $Micro --seed 101 --soap-freq 20 --vram-fraction 0.84 --cpu-offload @Extra
         }
@@ -67,7 +70,19 @@ for ($i = 0; $i -lt $Arms.Count; $i++) {
     if ($i -eq 2) {
         $Report = Get-Content -Raw -LiteralPath "$Train\session7.json" | ConvertFrom-Json
         $Summary = Get-Content -Raw -LiteralPath "$Out\resumen.json" | ConvertFrom-Json
-        if (-not $Report.gates.G2 -or $Summary.skips -gt 2 -or $Summary.nonfinite -ne 0) {
+        if ($Summary.skips -gt 2 -or $Summary.nonfinite -ne 0) { throw 'M1 stability criteria failed' }
+        if ($Report.check_m0) {
+            $Control = Join-Path $Train 'p30m_arm1_m0_v2'
+            if (-not (Test-Path -LiteralPath "$Control\resumen.json")) {
+                $Resume = @()
+                if (Test-Path -LiteralPath "$Control\resume.pt") { $Resume += '--resume' }
+                Invoke-LabModule train.run_ladder --rung p30m_m0 --out $Control --microbatch 8 --seed 101 --soap-freq 20 --vram-fraction 0.84 --cpu-offload @Resume
+            }
+            Invoke-LabModule train.eval_val_rows "$Control\ck_100" --microbatch 4 --vram-fraction 0.84
+            Save-CampaignReport 'AdamW M0 control and paired G2'
+            $Report = Get-Content -Raw -LiteralPath "$Train\session7.json" | ConvertFrom-Json
+        }
+        if (-not $Report.gates.G2) {
             throw 'M1 failed G2 or stability criteria. Later arms remain paused.'
         }
     }

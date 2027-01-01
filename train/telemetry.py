@@ -35,6 +35,10 @@ def grad_norm(opt: Optimizer) -> Tensor:
     params = gradients(opt)
     if not params:
         return opt.param_groups[0]["params"][0].new_zeros(())
+    return parameter_grad_norm(params)
+
+
+def parameter_grad_norm(params: list[nn.Parameter]) -> Tensor:
     return torch.stack(
         [
             torch.linalg.vector_norm(

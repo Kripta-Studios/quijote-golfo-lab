@@ -192,7 +192,7 @@ def recipe(rung: Rung, *, parent: str | None = None, growth: bool = False) -> Re
             rung,
             27300 if repeat else 100000,
             50000 if repeat else None,
-            bpe=base != "m0",
+            bpe=False,
             htss=base in ("m2", "m3"),
             cpl=base in ("m2", "m3"),
             ep2_dropout=repeat,
@@ -427,6 +427,7 @@ def main(argv: list[str] | None = None) -> None:
 
     runtime_options(parser)
     parser.add_argument("--parent", choices=("m0", "m1", "m2", "m3"))
+    parser.add_argument("--no-cpl", action="store_true")
     parser.add_argument("--growth", action="store_true")
     parser.add_argument("--winning-parent", choices=("m0", "m1", "m2", "m3"))
     args = parser.parse_args(argv)
@@ -435,6 +436,8 @@ def main(argv: list[str] | None = None) -> None:
     from quijote_x.gpu_lock import find_lab_root
 
     spec = recipe(args.rung, parent=args.parent, growth=args.growth)
+    if args.no_cpl:
+        spec = replace(spec, cpl=False)
     if args.winning_parent:
         if (
             spec.rung not in (Rung.M0, Rung.M1, Rung.M2, Rung.M3, Rung.M4)
@@ -444,6 +447,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("Winner and parent do not match")
         spec = replace(
             spec,
+            bpe=False,
             distalign=args.winning_parent == "m3",
             fm=args.winning_parent == "m3",
             raw_rho=args.winning_parent == "m3",
