@@ -368,10 +368,13 @@ class Phase0CausalLMWrapper(PreTrainedModel):
             (b, t, self.config.vocab_size), device=ids.device, dtype=torch.float32
         )
         # Keep GEMM shapes fixed when a future token changes to EOS.
-        for start in range(0, b, 2):
-            block = ids[start : start + 2]
+        # Quijote-X packs a data-dependent number of sparse expert tiles.
+        # An unrelated row must not change its GEMM launches at EOS boundaries.
+        width = 1 if self.config.backbone["model_type"] == "quijote_x" else 2
+        for start in range(0, b, width):
+            block = ids[start : start + width]
             cuts = (block[:, 1:] == 1).nonzero().tolist()
-            result = out[start : start + 2]
+            result = out[start : start + width]
             if not cuts:
                 result.copy_(self._window(block))
                 continue
