@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -143,6 +144,7 @@ def test_configured_rms_norm_epsilon():
 
 
 @pytest.mark.parametrize("sparse_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.skipif(os.getenv("CUDA_VISIBLE_DEVICES") == "-1", reason="CPU only")
 def test_grouped_expert_amp(sparse_dtype):
     from quijote_x.gpu_lock import find_lab_root
 

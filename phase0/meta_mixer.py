@@ -7,6 +7,8 @@ from functools import cache
 import torch
 from torch import Tensor, nn
 
+from .domain_tilts import DomainTilts
+
 # A block owns one document stream. Only the scalar temperatures are serial.
 # The large softmax and expert mixture still use PyTorch across all rows.
 _CUDA = r"""
@@ -110,6 +112,7 @@ class SoftBayesMetaMixer(nn.Module):
         prior: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
+        self.domain: DomainTilts | None = None
         if not (0.5 <= beta0 <= 2 and 0 < h0 < math.inf and 0 < lambda_beta < math.inf):
             raise ValueError("Invalid inverse temperature, damping or regularization")
         if not all(0 <= x <= 1 for x in (gamma_beta, eta_sb, alpha_fs)):
@@ -233,7 +236,12 @@ class SoftBayesMetaMixer(nn.Module):
 
     @torch.no_grad()
     def mix(
-        self, ids: Tensor, neural_probs: Tensor, experts: Sequence[Tensor] = ()
+        self,
+        ids: Tensor,
+        neural_probs: Tensor,
+        experts: Sequence[Tensor] = (),
+        *,
+        abstain: tuple[int, Tensor] | None = None,
     ) -> Tensor:
         """Mix FP32 probabilities without materializing a [B,T,V,M] tensor."""
         components = (neural_probs, *experts)
@@ -242,6 +250,16 @@ class SoftBayesMetaMixer(nn.Module):
             [p[:, :-1].gather(-1, targets) for p in components], dim=-1
         )
         weights = self.weights(ids, observed)
+        if abstain is not None:
+            # On a copy miss preserve the relative weights of all other readers.
+            index, miss = abstain
+            active = weights.clone()
+            active[..., index] = 0
+            mass = active.sum(-1, keepdim=True)
+            active[..., 0].masked_fill_(mass.squeeze(-1) == 0, 1)
+            weights = torch.where(
+                miss[..., None], active / active.sum(-1, keepdim=True), weights
+            )
         result = weights[..., :1] * neural_probs
         for i, expert in enumerate(experts, start=1):
             result.addcmul_(expert, weights[..., i : i + 1])
@@ -251,6 +269,8 @@ class SoftBayesMetaMixer(nn.Module):
     def forward(
         self, ids: Tensor, neural_probs: Tensor, experts: Sequence[Tensor] = ()
     ) -> Tensor:
+        if self.domain is not None:
+            neural_probs = self.domain(ids, neural_probs)
         return finite_log_probs(self.mix(ids, neural_probs, experts))
 
 

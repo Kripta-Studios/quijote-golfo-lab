@@ -102,17 +102,25 @@ def verify(
 
 
 if __name__ == "__main__":
-    from .runtime import gpu_lock
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--length", type=int, default=1000)
     args = parser.parse_args()
-    with gpu_lock():
+    if args.cpu:
         model = AutoModelForCausalLM.from_pretrained(
             args.checkpoint, trust_remote_code=True, local_files_only=True
         )
-        metrics = verify(model.cuda())
+        metrics = verify(model, args.length, measure_memory=False)
+    else:
+        from .runtime import gpu_lock
+
+        with gpu_lock():
+            model = AutoModelForCausalLM.from_pretrained(
+                args.checkpoint, trust_remote_code=True, local_files_only=True
+            )
+            metrics = verify(model.cuda(), args.length)
     print(metrics)
     args.output.write_text(json.dumps(metrics, indent=2))
     if not metrics["passed"]:

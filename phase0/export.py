@@ -4,6 +4,25 @@ import shutil
 from pathlib import Path
 
 
+def export_readout(destination: Path) -> None:
+    src = Path(__file__).parent
+    for name in (
+        "wrapper",
+        "causal_dawg",
+        "causal_unigram",
+        "neural_cache",
+        "chunked_rls",
+        "meta_mixer",
+        "picaro",
+        "position",
+        "gbmc",
+        "dt_clda",
+        "domain_tilts",
+        "eg_clr",
+    ):
+        shutil.copyfile(src / f"{name}.py", destination / f"{name}.py")
+
+
 def export_runtime(destination: str | Path) -> None:
     """Copy importable runtime modules and embed readable C++ query sources.
 

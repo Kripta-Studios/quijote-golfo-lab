@@ -19,6 +19,10 @@ from transformers.modeling_outputs import CausalLMOutput
 from .causal_dawg import CausalDAWG
 from .causal_unigram import CausalUnigram
 from .chunked_rls import ChunkedRLS
+from .domain_tilts import DomainTilts
+from .dt_clda import DTCLDA
+from .eg_clr import EGCLRV2, Candidates, candidates
+from .gbmc import GBMC
 from .meta_mixer import SoftBayesMetaMixer, finite_log_probs
 from .neural_cache import NeuralCache
 from .picaro import OrderedCopyMass, pack_experts
@@ -54,12 +58,22 @@ class Phase0Config(PretrainedConfig):
         params: dict | None = None,
         use_dfa: bool = False,
         index_experts: list[dict[str, Any]] | None = None,
+        use_gbmc: bool = False,
+        use_dt_clda: bool = False,
+        use_domain_tilts: bool = False,
+        use_eg_clr: bool = False,
+        eval_row_isolated: bool = False,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
         if stage not in range(9):
             raise ValueError("Expected stage in 0..8")
         self.use_dfa = use_dfa
+        self.use_gbmc = use_gbmc
+        self.use_dt_clda = use_dt_clda
+        self.use_domain_tilts = use_domain_tilts
+        self.use_eg_clr = use_eg_clr
+        self.eval_row_isolated = eval_row_isolated
         self.index_experts = index_experts or []
         owners = {}
         for spec in self.index_experts:
@@ -120,6 +134,12 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         index_store: dict[str, nn.Module] | nn.ModuleDict | None = None,
         index_experts: list[dict[str, Any]] | None = None,
         whiten_tensors: dict[str, Tensor] | None = None,
+        use_gbmc: bool = False,
+        use_dt_clda: bool = False,
+        use_domain_tilts: bool = False,
+        domain_table: Tensor | None = None,
+        use_eg_clr: bool = False,
+        eval_row_isolated: bool = False,
     ) -> Self:
         data = model.config.to_dict()
         data.pop("_name_or_path", None)
@@ -140,9 +160,28 @@ class Phase0CausalLMWrapper(PreTrainedModel):
             params,
             use_dfa=dfa is not None,
             index_experts=index_experts,
+            use_gbmc=use_gbmc,
+            use_dt_clda=use_dt_clda,
+            use_domain_tilts=use_domain_tilts,
+            use_eg_clr=use_eg_clr,
+            eval_row_isolated=eval_row_isolated,
             hidden_size=model.config.hidden_size,
         )
         wrapper = cls(cfg, model)
+        if use_gbmc:
+            from .corpus import TOKENIZER
+
+            wrapper.gbmc.build_tables(TOKENIZER)
+        if use_domain_tilts:
+            if (
+                domain_table is None
+                or domain_table.shape != (9, cfg.vocab_size)
+                or not domain_table.isfinite().all()
+                or domain_table[0].any()
+                or domain_table.abs().max() > 2
+            ):
+                raise ValueError("Supply the appropriate train-prefix [9,V] tilt table")
+            wrapper.mixer.domain.tilts.copy_(domain_table)
         if dfa is not None:
             wrapper.dfa = dfa
         for key in wrapper.index_store:
@@ -154,6 +193,8 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         if whiten_tensors is not None:
             for name in ("mu", "W_wh", "W_rls"):
                 getattr(wrapper, name).copy_(whiten_tensors[name])
+            if use_dt_clda:
+                wrapper.dt_clda.mu.copy_(wrapper.mu)
         return wrapper.to(model.device).eval()
 
     @classmethod
@@ -196,22 +237,12 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         backbone_source_dir: str | Path | None = None,
         tokenizer_source_dir: str | Path | None = None,
     ) -> Path:
-        from .export import export_runtime
+        from .export import export_readout, export_runtime
 
         dest = Path(dest)
         super().save_pretrained(dest)
         runtime = Path(__file__).parent
-        for name in (
-            "wrapper",
-            "causal_dawg",
-            "causal_unigram",
-            "neural_cache",
-            "chunked_rls",
-            "meta_mixer",
-            "picaro",
-            "position",
-        ):
-            shutil.copyfile(runtime / f"{name}.py", dest / f"{name}.py")
+        export_readout(dest)
         if (
             self.config.backbone["model_type"] == "quijote_x"
             and backbone_source_dir is None
@@ -230,7 +261,7 @@ class Phase0CausalLMWrapper(PreTrainedModel):
                 path = Path(tokenizer_source_dir) / name
                 if path.exists():
                     shutil.copyfile(path, dest / name)
-        if self.config.use_dfa or self.config.index_experts:
+        if self.config.use_dfa or self.config.index_experts or self.config.use_gbmc:
             export_runtime(dest)
         return dest
 
@@ -279,24 +310,34 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         self.active_indexes = []
         docs = [] if config.stage < 5 else ["dawg"]
         if config.stage >= 6:
-            if config.index_experts or "unigram" in params:
+            if not config.use_domain_tilts and (
+                config.index_experts or "unigram" in params
+            ):
                 docs.append("unigram")
             docs.append("cache")
-        docs = params.get("doc_experts", docs)
+        docs = list(params.get("doc_experts", docs))
+        if config.use_gbmc and "gbmc" not in docs:
+            docs.append("gbmc")
         mixer = params.get("mixer", {}).copy()
         if config.stage < 8:
             mixer.update(eta_sb=0.0, alpha_fs=0.0)
         n = 1 + len(config.index_experts) + len(docs)
         prior = mixer.get("prior", [1.0] * n)
-        if len(prior) != n or n > 8 or any(w < 0 for w in prior):
+        if len(prior) != n or n > 32 or any(w < 0 for w in prior):
             raise ValueError("Expected one nonnegative weight per expert, neural first")
+        raw_count = 0
         for i, spec in enumerate(config.index_experts, 1):
+            if spec["type"] == "wavelet_fm":
+                channel = "short" if raw_count == 0 else "long"
+                raw_count += 1
+            else:
+                channel = "canon" if spec["type"] == "canonical_fm" else "morph"
             if prior[i] == 0:
                 continue
             key = spec.get("share_from") or spec["name"]
             if key not in self.index_store:
                 self.index_store[key] = index_types()[spec["type"]]()
-            self.active_indexes.append((key, spec.get("kwargs", {})))
+            self.active_indexes.append((key, spec.get("kwargs", {}), channel))
         self.active_docs = [
             name
             for name, w in zip(
@@ -309,32 +350,81 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         self.mixer = SoftBayesMetaMixer(**mixer)
         self.mixer._non_persistent_buffers_set.add("prior")
         d = config.hidden_size
+        v = config.vocab_size
+        self.gbmc = GBMC(v, **params.get("gbmc", {})) if config.use_gbmc else None
+        self.dt_clda = (
+            DTCLDA(d, v, **params.get("dt_clda", {})) if config.use_dt_clda else None
+        )
+        self.eg_clr = EGCLRV2(**params.get("eg_clr", {})) if config.use_eg_clr else None
+        if config.use_domain_tilts:
+            self.mixer.domain = DomainTilts(v, **params.get("domain_tilts", {}))
         self.register_buffer("mu", torch.zeros(d))
         self.register_buffer("W_wh", torch.eye(d))
         self.register_buffer("W_rls", torch.eye(min(128, d), d))
 
-    def _window(self, ids: Tensor) -> Tensor:
+    @torch.no_grad()
+    def delta_inputs(self, ids: Tensor) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Use identical pre-adaptation scores for training and inference."""
         z, hidden = backbone_outputs(self.backbone, ids)
         if self.dfa is not None:
             z = self.dfa.apply_mask(z, ids)
+        neural = z.softmax(-1) if self.eg_clr is not None else None
         if self.use_rls:
             z = self.rls(ids, hidden, z, self.W_rls, self.mu, inplace=True)
+        return hidden, z, neural
+
+    @torch.no_grad()
+    def readout(self, ids: Tensor) -> tuple[Tensor, Tensor, Candidates | None]:
+        """Frozen mixture and optional training features for one document."""
+        hidden, z, neural = self.delta_inputs(ids)
+        sources = {"neural": neural} if neural is not None else {}
+        gate = alignment = None
+        abstain = None
+        if self.dt_clda is not None:
+            z, gate = self.dt_clda(ids, hidden, z)
+            if self.eg_clr is not None:
+                sources["dt"] = z.softmax(-1)
         p = self.mixer.temperature(ids, z) if self.use_newton else z.softmax(-1)
         del z
-        experts = [
-            self.index_store[k].query_batch(ids, p, **kw)
-            for k, kw in self.active_indexes
-        ]
+        if self.mixer.domain is not None:
+            p = self.mixer.domain(ids, p)
+            sources["domain"] = p
+        experts = []
+        for k, kw, channel in self.active_indexes:
+            q = self.index_store[k].query_batch(ids, p, **kw)
+            experts.append(q)
+            sources[channel] = q
         experts.extend(expert.query_batch(ids, p) for expert in self.experts)
         for name in self.active_docs:
             if name == "cache":
                 experts.append(self.cache(ids, hidden, p, self.mu, self.W_wh))
             elif name in ("dawg", "unigram"):
                 experts.append(getattr(self, name)(ids, p))
+            elif name == "gbmc" and self.gbmc is not None:
+                q, stats = self.gbmc(ids, p)
+                experts.append(q)
+                alignment = stats.max_align_score
+                abstain = (len(experts), stats.match_count == 0)
             else:
                 raise ValueError(f"Unknown document expert {name}")
-        result = self.mixer.mix(ids, p, experts) if experts else p
-        del experts
+            sources[name] = experts[-1]
+        result = self.mixer.mix(ids, p, experts, abstain=abstain) if experts else p
+        if self.eg_clr is None:
+            return result, p, None
+        log_mix = finite_log_probs(result.clone())
+        return (
+            log_mix,
+            p,
+            candidates(ids, log_mix, sources, self.eg_clr.k, gate, alignment),
+        )
+
+    def _window(self, ids: Tensor) -> Tensor:
+        result, p, data = self.readout(ids)
+        if data is not None:
+            result = self.eg_clr(result, data)
+            if self.dfa is None:
+                return result
+            result = result.exp()
         valid = None
         if self.dfa is not None:
             valid = (
@@ -370,7 +460,8 @@ class Phase0CausalLMWrapper(PreTrainedModel):
         # Keep GEMM shapes fixed when a future token changes to EOS.
         # Quijote-X packs a data-dependent number of sparse expert tiles.
         # An unrelated row must not change its GEMM launches at EOS boundaries.
-        width = 1 if self.config.backbone["model_type"] == "quijote_x" else 2
+        isolate = self.config.eval_row_isolated and not self.training
+        width = 1 if isolate or self.config.backbone["model_type"] == "quijote_x" else 2
         for start in range(0, b, width):
             block = ids[start : start + width]
             cuts = (block[:, 1:] == 1).nonzero().tolist()
