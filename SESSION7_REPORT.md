@@ -24,6 +24,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 
 | Arm | Tokens | Charged FLOPs | Routed FLOPs | tok/s | Peak GB | Weighted BPB | Pooled BPB | Skips |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Dense | 16796000 | 9839658995712000 | — | 35128.42 | 7.1177 | 2.5697114 | 2.3920117 | 0 |
 
 Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
 
@@ -38,6 +39,9 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 
 | Arm | Bytes | ES | CA | GL | EU | Web | Wiki | Gazette |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Dense | 7988284 | 2.250930 | 2.877947 | 2.645880 | 2.822869 | 2.377825 | 2.453358 | 2.399888 |
+
+Gazette has 15 packed rows. Treat this subset as exploratory.
 
 ## Decisions
 
