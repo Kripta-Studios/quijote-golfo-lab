@@ -496,7 +496,19 @@ class Trainer:
         state = torch.load(
             self.output / "resume.pt", map_location="cpu", weights_only=True
         )
-        if asdict(Config(**state["config"])) != asdict(self.config):
+        # Save cadence and memory placement can change between Colab sessions.
+        saved = Config(**state["config"])
+        cfg = self.config
+        if cfg.rung in ("mini_v2_sota", "golfo_v2_sota"):
+            saved = replace(
+                saved,
+                cpu_offload=cfg.cpu_offload,
+                grad_ckpt=cfg.grad_ckpt,
+                microbatch=cfg.microbatch,
+            )
+        if asdict(replace(saved, save_every_seconds=cfg.save_every_seconds)) != asdict(
+            cfg
+        ):
             raise ValueError("Incompatible training configuration")
         self.growth_diff = state["growth_diff"]
         if self.growth_diff is not None:
@@ -760,8 +772,6 @@ class Trainer:
             raise FileExistsError("Use a new run directory or resume")
         if stop_after is not None and stop_after <= self.index:
             raise ValueError("stop_after must advance training")
-        if self.index == len(self.steps):
-            return json.loads((self.output / "resumen.json").read_text())
         phase_a_end = next(
             (s.end for s in self.steps if s.start + s.size == self.grow_at), 0
         )
@@ -786,10 +796,15 @@ class Trainer:
             progress = step.end / self.steps[-1].end
             self.schedule.update(self.net.model, progress)
             if step.cut == 100:
-                if cfg.rung == "p50m_win_ep2":
+                if cfg.rung in (
+                    "p50m_win_ep2",
+                    "p50m_v2_sota_ep2",
+                    "mini_v2_sota",
+                    "golfo_v2_sota",
+                ):
                     export(self.net.model, self.output / "pre_soup", self.tokenizer)
                 self.schedule.apply_soup(self.net.model)
-                if cfg.rung.startswith(("p30m_", "p50m_")):
+                if cfg.rung.startswith(("p30m_", "p50m_")) or "v2_sota" in cfg.rung:
                     # Only the terminal checkpoint has consumed both FP32 banks.
                     # Retain model, optimizer and counters for post-run forensics.
                     self.schedule.ema.clear()
@@ -869,6 +884,7 @@ class Trainer:
                 self.dashboard.reset()
             if step.cut and (
                 not cfg.rung.startswith(("p30m_", "p50m_"))
+                or cfg.rung == "p50m_v2_sota_ep2"
                 or step.cut >= (50 if cfg.rung == "p50m_win_ep2" else 100)
             ):
                 path = self.output / f"ck_{step.cut:03d}"
@@ -877,7 +893,8 @@ class Trainer:
                 self.save()
                 last_save = perf_counter()
             elif save_on_stop and (
-                self.index == stop_after or perf_counter() - last_save >= 1800
+                self.index == stop_after
+                or perf_counter() - last_save >= cfg.save_every_seconds
             ):
                 self.save()
                 last_save = perf_counter()
@@ -889,7 +906,9 @@ class Trainer:
                 or cfg.length != 1000
                 or not hasattr(self.net.model, "save_pretrained")
             )
-            (self.output / "resumen.json").write_text(json.dumps(summary, indent=2))
+            temp = self.output / "resumen.tmp"
+            temp.write_text(json.dumps(summary, indent=2))
+            temp.replace(self.output / "resumen.json")
         return summary
 
 
@@ -919,6 +938,7 @@ def initialize_model(
 
 
 def runtime_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--save-every-seconds", type=int, default=1800)
     parser.add_argument("--no-grad-ckpt", action="store_true")
     parser.add_argument("--soap-freq", type=int, default=10)
     parser.add_argument("--flop-audit-every", type=int, default=0)
@@ -938,6 +958,7 @@ def runtime_config(cfg: Config, args: argparse.Namespace) -> Config:
         raise ValueError("Invalid SOAP frequency, audit interval or VRAM fraction")
     return replace(
         cfg,
+        save_every_seconds=args.save_every_seconds,
         grad_ckpt=not args.no_grad_ckpt,
         soap_freq=args.soap_freq,
         flop_audit_every=args.flop_audit_every,

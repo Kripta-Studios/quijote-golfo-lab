@@ -63,8 +63,11 @@ class Config:
     lexical_blanking: float = 0.0
     conf_reweight: bool = False
     log_num_zeros: bool = False
+    save_every_seconds: int = 1800
 
     def __post_init__(self) -> None:
+        if self.save_every_seconds <= 0:
+            raise ValueError("Expected a positive checkpoint interval")
         if not all(
             0 <= p <= 1
             for p in (self.bias_freeze_u, self.ep2_mem_dropout, self.lexical_blanking)
@@ -220,8 +223,8 @@ def config_from_audit(
 ) -> Config:
     """Price all-real expert dispatch separately for each active depth."""
     phase = report[track]["phase_b"]
-    if report["context"] != 1000 or not 1 <= microbatch <= 8:
-        raise ValueError("Expected the 1000-token audit and microbatch size 1..8")
+    if report["context"] != 1000 or not 1 <= microbatch <= 16:
+        raise ValueError("Expected the 1000-token audit and microbatch size 1..16")
     # Price the teacher at one third of a training row. MTP gets 2 units and CPL gets 1.
     unit = math.ceil(phase["all_real_fcm_per_token"] * 1000 / 120)
     golfo = track == "golfo"
