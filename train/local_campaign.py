@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from quijote_x.gpu_lock import find_lab_root, gpu_lock
-from train.eval_val_rows import paired
+from train.eval_val_rows import WEIGHTS, paired
 from train.local_smoke import gate
 
 ARMS = (
@@ -366,7 +366,12 @@ def report(root: Path, smoke: Path) -> None:
         results["gates"]["G7"] = all(checks.values())
     lines += [
         "",
-        "Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.",
+        (
+            "Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. "
+            "The 9.84e15 and 1.64e16 budgets are ceilings. Whole-row charges and actual routed costs differ. "
+            "The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes. "
+            "The 50M run uses more compute than the six selection arms. The intervals measure paired row uncertainty for seed 101."
+        ),
         "",
         "## Paired comparisons",
         "",
@@ -452,8 +457,28 @@ def report(root: Path, smoke: Path) -> None:
         ]
         if (final / "official.json").exists():
             results["verification"] = read(final / "official.json")
+            verification = results["verification"]
+            official_scores = verification["official"]
+            aggregate = sum(w * official_scores[k] for k, w in WEIGHTS.items())
             lines += [
-                "The official evaluation used only ck_100 after selection. The verifier count and scores appear below.",
+                "### Official evaluation",
+                "",
+                (
+                    "The only spanislm_bpb_heldout run used p50m_win_ep2/ck_100 after selection. "
+                    "The official tokenizer matched the exported tokenizer. "
+                    f"verificar.preparar_modelo passed and verificar.contar_parametros counted {verification['elements']:,} stored elements. "
+                    "The weighted column applies the same language weights as the validation table."
+                ),
+                "",
+                "| ES | CA | GL | EU | Weighted BPB |",
+                "|---:|---:|---:|---:|---:|",
+                "| "
+                + " | ".join(
+                    f"{official_scores[k]:.7f}" for k in ("es", "ca", "gl", "eu")
+                )
+                + f" | {aggregate:.7f} |",
+                "",
+                "### Go and kill decisions",
                 "",
             ]
     for key, label in zip(

@@ -44,7 +44,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 | M4 | 29420000 | 9839505656178300 | 9335970650098688 | 2723.62 | 9.9111 | 1.4815924 | 1.4091110 | 0 |
 | Winner Ep2 | 50000000 | 15920640093061200 | 15869045099593728 | 2496.73 | 9.1310 | 1.3865492 | 1.3203994 | 0 |
 
-Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
+Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The 9.84e15 and 1.64e16 budgets are ceilings. Whole-row charges and actual routed costs differ. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes. The 50M run uses more compute than the six selection arms. The intervals measure paired row uncertainty for seed 101.
 
 ## Paired comparisons
 
@@ -109,7 +109,15 @@ M4 inherited M2. Growth produced a maximum logit difference of 0. The adjacent l
 
 The change from ck_075 to ck_100 was -76.3327 mBPB. Final averaging alone changed BPB by +0.2301 mBPB. This run tests the epoch-two trajectory. It cannot isolate AntiMem or dropout without a matched control.
 
-The official evaluation used only ck_100 after selection. The verifier count and scores appear below.
+### Official evaluation
+
+The only spanislm_bpb_heldout run used p50m_win_ep2/ck_100 after selection. The official tokenizer matched the exported tokenizer. verificar.preparar_modelo passed and verificar.contar_parametros counted 742,656,348 stored elements. The weighted column applies the same language weights as the validation table.
+
+| ES | CA | GL | EU | Weighted BPB |
+|---:|---:|---:|---:|---:|
+| 1.2064959 | 1.3692044 | 1.4327879 | 1.5743381 | 1.3578644 |
+
+### Go and kill decisions
 
 - G1 M0 · GO
 - G2 UltraMem + Chorus · GO
