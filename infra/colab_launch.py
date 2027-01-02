@@ -277,17 +277,22 @@ def evaluate(root: Path, out: Path, phase0: bool) -> dict:
 
 
 def progress(path: Path, total: int, rate: float | None) -> None:
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 65536))
+            lines = stream.readlines()
+        if len(lines) < 3:
+            return
+        # The first/last record may be partial during a concurrent append.
+        records = [json.loads(line) for line in lines[1:] if line.endswith(b"\n")]
+        if not records:
+            return
+        speed = median(row["tokens_per_s"] for row in records)
+        remaining = total - records[-1]["rows"] * 1000
+    except (OSError, ValueError, KeyError):
         return
-    with path.open("rb") as stream:
-        stream.seek(max(0, path.stat().st_size - 65536))
-        lines = stream.readlines()
-    if len(lines) < 3:
-        return
-    # The first/last record may be partial during a concurrent append.
-    records = [json.loads(line) for line in lines[1:] if line.endswith(b"\n")]
-    speed = median(row["tokens_per_s"] for row in records)
-    remaining = total - records[-1]["rows"] * 1000
     print("Remaining training estimate", estimate(remaining, speed, rate), flush=True)
 
 
