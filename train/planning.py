@@ -64,6 +64,7 @@ class Config:
     conf_reweight: bool = False
     log_num_zeros: bool = False
     save_every_seconds: int = 1800
+    final_soup: bool = True
 
     def __post_init__(self) -> None:
         if self.save_every_seconds <= 0:

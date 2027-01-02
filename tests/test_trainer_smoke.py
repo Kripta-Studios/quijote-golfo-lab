@@ -3,6 +3,7 @@
 import itertools
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -318,6 +319,19 @@ def test_train_wrap_resume(tmp_path):
     }
     assert len(list((tmp_path / "full").glob("ck_*/model.safetensors"))) == 5
     assert len(list((tmp_path / "full").glob("ck_*/tokenizer.json"))) == 5
+    without_soup = create("without_soup")
+    without_soup.config = replace(cfg, final_soup=False)
+    assert without_soup.run()["tokens"] == result["tokens"]
+    assert full.history == without_soup.history
+    assert any(
+        not torch.equal(p, q)
+        for p, q in zip(
+            full.net.parameters(), without_soup.net.parameters(), strict=True
+        )
+    )
+    without_soup.schedule.apply_soup(without_soup.net.model)
+    for p, q in zip(full.net.parameters(), without_soup.net.parameters(), strict=True):
+        assert torch.equal(p, q)
     split = create("split")
     split.run(6)
     with split.log.open("a") as log:

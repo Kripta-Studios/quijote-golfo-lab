@@ -497,7 +497,9 @@ class Trainer:
             self.output / "resume.pt", map_location="cpu", weights_only=True
         )
         # Save cadence and memory placement can change between Colab sessions.
-        saved = Config(**state["config"])
+        saved_cfg = dict(state["config"])
+        saved_cfg.setdefault("final_soup", True)
+        saved = Config(**saved_cfg)
         cfg = self.config
         if cfg.rung in ("mini_v2_sota", "golfo_v2_sota"):
             saved = replace(
@@ -796,14 +798,15 @@ class Trainer:
             progress = step.end / self.steps[-1].end
             self.schedule.update(self.net.model, progress)
             if step.cut == 100:
-                if cfg.rung in (
+                if cfg.final_soup and cfg.rung in (
                     "p50m_win_ep2",
                     "p50m_v2_sota_ep2",
                     "mini_v2_sota",
                     "golfo_v2_sota",
                 ):
                     export(self.net.model, self.output / "pre_soup", self.tokenizer)
-                self.schedule.apply_soup(self.net.model)
+                if cfg.final_soup:
+                    self.schedule.apply_soup(self.net.model)
                 if cfg.rung.startswith(("p30m_", "p50m_")) or "v2_sota" in cfg.rung:
                     # Only the terminal checkpoint has consumed both FP32 banks.
                     # Retain model, optimizer and counters for post-run forensics.
@@ -945,7 +948,14 @@ def runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vram-fraction", type=float)
     parser.add_argument("--ep2-mem-dropout", type=float)
     parser.add_argument("--lexical-blanking", type=float, nargs="?", const=0.1)
-    for name in ("cpu-offload", "anti-mem", "ep2-dropout", "fast-ema", "conf-reweight"):
+    for name in (
+        "cpu-offload",
+        "anti-mem",
+        "ep2-dropout",
+        "final-soup",
+        "fast-ema",
+        "conf-reweight",
+    ):
         parser.add_argument("--" + name, action=argparse.BooleanOptionalAction)
 
 
@@ -964,6 +974,7 @@ def runtime_config(cfg: Config, args: argparse.Namespace) -> Config:
         flop_audit_every=args.flop_audit_every,
         vram_fraction=args.vram_fraction,
         cpu_offload=args.cpu_offload,
+        final_soup=cfg.final_soup if args.final_soup is None else args.final_soup,
         anti_mem=cfg.anti_mem if args.anti_mem is None else args.anti_mem,
         ep2_dropout=cfg.ep2_dropout if args.ep2_dropout is None else args.ep2_dropout,
         fast_ema=cfg.fast_ema if args.fast_ema is None else args.fast_ema,

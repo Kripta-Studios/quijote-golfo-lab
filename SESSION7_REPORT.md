@@ -20,7 +20,7 @@ CPU preflight used the full-width 1000-token proxies. The streamed forward and b
 
 ## M1 stability intervention
 
-The original run skipped steps 384–421 consecutively. Its last saved state was step 337, loss 5.979159, one skip. It remains in p30m_arm2_m1 and is excluded from selection. M1 v2 and v3 both restart at row zero with seed 101. The original M0 predates the optimizer fixes, so G2 measures the combined effect of the optimizer and architecture changes.
+The original run skipped steps 384–421 consecutively. Its last saved state was step 337, loss 5.979159, one skip. The logs remain in p30m_arm2_m1. The run is excluded from selection. M1 v2 and v3 both restart at row zero with seed 101. The original M0 predates the optimizer fixes, so G2 measures the combined effect of the optimizer and architecture changes.
 
 Ten of 222 SOAP matrices saturated the old condition estimate at 1e12. The tied embedding had RMS 7.028 and its normalized AdEMAMix slow component had RMS 26.48 and maximum magnitude 1352.63. CPU FP32 probes on training rows 15999 and 18303 gave LM-head logit RMS 352.30 and 355.97 versus 0.111 and 0.135 for the bilinear branch. Chorus RMS was 0.019–0.023, layer 2 UltraMem output RMS was 1.89–1.90. RowAdam rates were 0.0015 for Chorus, 0.002 for keys and 0.004 for values. The checkpoint cannot isolate the effect of the later step 382 refresh.
 
@@ -40,8 +40,11 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 | M0 | 31344000 | 9839641041567800 | 9526999683104768 | 5125.49 | 9.8860 | 1.7593044 | 1.6782989 | 3 |
 | M1 v3 | 29832000 | 9838717801857100 | 9466820137254912 | 4196.49 | 9.5966 | 1.4476221 | 1.3767668 | 0 |
 | M2 | 29308000 | 9839592821190000 | 9370766304120320 | 2616.71 | 9.0807 | 1.4725902 | 1.4013077 | 0 |
+| M3 | 29488000 | 9839009474962900 | 9350786785738752 | 2492.60 | 9.3114 | 1.5109804 | 1.4485091 | 0 |
+| M4 | 29420000 | 9839505656178300 | 9335970650098688 | 2723.62 | 9.9111 | 1.4815924 | 1.4091110 | 0 |
+| Winner Ep2 | 50000000 | 15920640093061200 | 15869045099593728 | 2496.73 | 9.1310 | 1.3865492 | 1.3203994 | 0 |
 
-Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
+Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The 9.84e15 and 1.64e16 budgets are ceilings. Whole-row charges and actual routed costs differ. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes. The 50M run uses more compute than the six selection arms. The intervals measure paired row uncertainty for seed 101.
 
 ## Paired comparisons
 
@@ -55,6 +58,23 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M2 vs Dense | -1097.1212 | [-1108.3492, -1086.3344] | 0.0000 | -1096.7775 |
 | M2 vs M0 | -286.7142 | [-294.9605, -279.7608] | 0.0000 | -280.1937 |
 | M2 vs M1 v3 | 24.9681 | [23.6272, 26.4190] | 1.0000 | 24.1282 |
+| M3 vs Dense | -1058.7311 | [-1070.5030, -1047.3555] | 0.0000 | -1057.9862 |
+| M3 vs M0 | -248.3240 | [-256.8229, -240.8887] | 0.0000 | -241.7664 |
+| M3 vs M1 v3 | 63.3583 | [61.6259, 65.0695] | 1.0000 | 63.8583 |
+| M3 vs M2 | 38.3902 | [36.8619, 39.8611] | 1.0000 | 39.0548 |
+| M4 vs Dense | -1088.1191 | [-1099.2700, -1077.4064] | 0.0000 | -1087.7347 |
+| M4 vs M0 | -277.7121 | [-285.8384, -270.8514] | 0.0000 | -271.1990 |
+| M4 vs M1 v3 | 33.9703 | [32.2589, 35.7405] | 1.0000 | 32.9113 |
+| M4 vs M2 | 9.0022 | [8.3003, 9.7043] | 1.0000 | 8.8380 |
+| M4 vs M3 | -29.3880 | [-31.0751, -27.6697] | 0.0000 | -30.1599 |
+| Winner Ep2 vs Dense | -1183.1622 | [-1195.3145, -1171.4015] | 0.0000 | -1182.9775 |
+| Winner Ep2 vs M0 | -372.7552 | [-381.5922, -364.9796] | 0.0000 | -366.1879 |
+| Winner Ep2 vs M1 v3 | -61.0729 | [-62.2574, -59.9301] | 0.0000 | -60.9365 |
+| Winner Ep2 vs M2 | -86.0410 | [-87.8857, -84.2783] | 0.0000 | -85.4676 |
+| Winner Ep2 vs M3 | -124.4312 | [-126.3410, -122.5152] | 0.0000 | -125.0866 |
+| Winner Ep2 vs M4 | -95.0431 | [-97.1841, -92.9860] | 0.0000 | -94.3184 |
+| ck_100 vs ck_075 | -76.3327 | [-77.3867, -75.3101] | 0.0000 | -76.4366 |
+| ck_100 vs pre_soup | 0.2301 | [0.0690, 0.4000] | 0.9966 | 0.1982 |
 
 ## Validation breakdown
 
@@ -64,6 +84,9 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M0 | 7988284 | 1.613722 | 1.856676 | 1.800968 | 1.911433 | 1.679000 | 1.677166 | 1.631290 |
 | M1 v3 | 7988284 | 1.320037 | 1.523172 | 1.500392 | 1.574471 | 1.402329 | 1.268804 | 1.299316 |
 | M2 | 7988284 | 1.344283 | 1.546619 | 1.521337 | 1.606430 | 1.424557 | 1.302665 | 1.341880 |
+| M3 | 7988284 | 1.398569 | 1.577429 | 1.551320 | 1.629014 | 1.481090 | 1.309740 | 1.378400 |
+| M4 | 7988284 | 1.351152 | 1.559866 | 1.530157 | 1.615635 | 1.431837 | 1.312469 | 1.356471 |
+| Winner Ep2 | 7988284 | 1.267390 | 1.452475 | 1.438102 | 1.507388 | 1.347135 | 1.207235 | 1.245466 |
 
 Gazette has 15 packed rows. Treat this subset as exploratory.
 
@@ -71,14 +94,41 @@ Gazette has 15 packed rows. Treat this subset as exploratory.
 
 M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed or its gradient cosine fell below −0.05. G3 alone cannot isolate CPL from HTSS.
 
+M3 versus M2 changed Wiki by +7.08, Gazette by +36.52 and EU by +22.58 mBPB. This comparison also changes the auxiliary loss because M3 drops CPL.
+
+M4 inherited M2. Growth produced a maximum logit difference of 0. The adjacent loss change was -0.09551 nats. The validation delta against M2 was +9.0022 mBPB.
+
+### Epoch two and final averaging
+
+| Export | Weighted BPB |
+|---|---:|
+| ck_050 | 1.5171133 |
+| ck_075 | 1.4628819 |
+| pre_soup | 1.3863191 |
+| ck_100 | 1.3865492 |
+
+The change from ck_075 to ck_100 was -76.3327 mBPB. Final averaging alone changed BPB by +0.2301 mBPB. This run tests the epoch-two trajectory. It cannot isolate AntiMem or dropout without a matched control.
+
+### Official evaluation
+
+The only spanislm_bpb_heldout run used p50m_win_ep2/ck_100 after selection. The official tokenizer matched the exported tokenizer. verificar.preparar_modelo passed and verificar.contar_parametros counted 742,656,348 stored elements. The weighted column applies the same language weights as the validation table.
+
+| ES | CA | GL | EU | Weighted BPB |
+|---:|---:|---:|---:|---:|
+| 1.2064959 | 1.3692044 | 1.4327879 | 1.5743381 | 1.3578644 |
+
+### Go and kill decisions
+
 - G1 M0 · GO
 - G2 UltraMem + Chorus · GO
 - G3 HTSS + CPL · KILL
-- G4 DistAlign + FM-RHO · pending
-- G5 UpLoop · pending
-- G7 AntiMem + soup validation · pending
+- G4 DistAlign + FM-RHO · KILL
+- G5 UpLoop · KILL
+- G7 AntiMem + soup validation · KILL
 
 G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum logged EU ESS. G5 compares adjacent losses across growth and BPB against the selected parent.
+
+<details><summary>Gate measurements and verification</summary>
 
 ~~~json
 {
@@ -87,12 +137,24 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
   "gates": {
     "G1": true,
     "G2": true,
-    "G3": false
+    "G3": false,
+    "G4": false,
+    "G5": false,
+    "G7": false
   },
   "evidence": {
     "entropy": 0.9827783223943263,
     "dead": 0,
     "mean_grad_cos": 0.04123866790905595,
+    "wiki_gazette_eu": [
+      0.007075800957169198,
+      0.036519842286660165,
+      0.02258487185011293
+    ],
+    "min_eu_ess": 0.48528968508138814,
+    "skips": 0,
+    "growth_diff": 0.0,
+    "loss_spike": -0.09550905227661133,
     "m1_step200": {
       "loss": 4.738015174865723,
       "skips": 0,
@@ -112,9 +174,32 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "m1_max_soap_cond": 196761.453125,
     "m1_final_dead_experts": 0,
     "m1_final_router_entropy": 0.9973706737363182,
-    "m1_worse_rows": 0
+    "m1_worse_rows": 0,
+    "cuts": {
+      "ck_050": 1.5171133235774117,
+      "ck_075": 1.4628819401665147,
+      "pre_soup": 1.386319125212554,
+      "ck_100": 1.3865492289153631
+    },
+    "epoch_improved": true,
+    "soup_improved": false
   },
   "parent": "m2",
-  "winner": null
+  "winner": "m1",
+  "verification": {
+    "elements": 742656348,
+    "official": {
+      "es": 1.2064958628016895,
+      "ca": 1.3692044281509328,
+      "gl": 1.4327879343903092,
+      "eu": 1.5743380981220836
+    }
+  }
 }
 ~~~
+
+</details>
+
+Selected m1 for the repeat run. The offline Minigolfo launch plan is in artifacts/runpod/launch_winner.sh.
+
+The offline plan sets --no-final-soup to retain the final model before averaging. It preserves the EMA teacher and epoch-two settings. No pod was rented.
