@@ -41,6 +41,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 | M1 v3 | 29832000 | 9838717801857100 | 9466820137254912 | 4196.49 | 9.5966 | 1.4476221 | 1.3767668 | 0 |
 | M2 | 29308000 | 9839592821190000 | 9370766304120320 | 2616.71 | 9.0807 | 1.4725902 | 1.4013077 | 0 |
 | M3 | 29488000 | 9839009474962900 | 9350786785738752 | 2492.60 | 9.3114 | 1.5109804 | 1.4485091 | 0 |
+| M4 | 29420000 | 9839505656178300 | 9335970650098688 | 2723.62 | 9.9111 | 1.4815924 | 1.4091110 | 0 |
 
 Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
 
@@ -60,6 +61,11 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M3 vs M0 | -248.3240 | [-256.8229, -240.8887] | 0.0000 | -241.7664 |
 | M3 vs M1 v3 | 63.3583 | [61.6259, 65.0695] | 1.0000 | 63.8583 |
 | M3 vs M2 | 38.3902 | [36.8619, 39.8611] | 1.0000 | 39.0548 |
+| M4 vs Dense | -1088.1191 | [-1099.2700, -1077.4064] | 0.0000 | -1087.7347 |
+| M4 vs M0 | -277.7121 | [-285.8384, -270.8514] | 0.0000 | -271.1990 |
+| M4 vs M1 v3 | 33.9703 | [32.2589, 35.7405] | 1.0000 | 32.9113 |
+| M4 vs M2 | 9.0022 | [8.3003, 9.7043] | 1.0000 | 8.8380 |
+| M4 vs M3 | -29.3880 | [-31.0751, -27.6697] | 0.0000 | -30.1599 |
 
 ## Validation breakdown
 
@@ -70,6 +76,7 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M1 v3 | 7988284 | 1.320037 | 1.523172 | 1.500392 | 1.574471 | 1.402329 | 1.268804 | 1.299316 |
 | M2 | 7988284 | 1.344283 | 1.546619 | 1.521337 | 1.606430 | 1.424557 | 1.302665 | 1.341880 |
 | M3 | 7988284 | 1.398569 | 1.577429 | 1.551320 | 1.629014 | 1.481090 | 1.309740 | 1.378400 |
+| M4 | 7988284 | 1.351152 | 1.559866 | 1.530157 | 1.615635 | 1.431837 | 1.312469 | 1.356471 |
 
 Gazette has 15 packed rows. Treat this subset as exploratory.
 
@@ -81,7 +88,7 @@ M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed 
 - G2 UltraMem + Chorus · GO
 - G3 HTSS + CPL · KILL
 - G4 DistAlign + FM-RHO · KILL
-- G5 UpLoop · pending
+- G5 UpLoop · KILL
 - G7 AntiMem + soup validation · pending
 
 G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum logged EU ESS. G5 compares adjacent losses across growth and BPB against the selected parent.
@@ -94,7 +101,8 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "G1": true,
     "G2": true,
     "G3": false,
-    "G4": false
+    "G4": false,
+    "G5": false
   },
   "evidence": {
     "entropy": 0.9827783223943263,
@@ -107,6 +115,8 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     ],
     "min_eu_ess": 0.48528968508138814,
     "skips": 0,
+    "growth_diff": 0.0,
+    "loss_spike": -0.09550905227661133,
     "m1_step200": {
       "loss": 4.738015174865723,
       "skips": 0,
@@ -129,6 +139,8 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "m1_worse_rows": 0
   },
   "parent": "m2",
-  "winner": null
+  "winner": "m1"
 }
 ~~~
+
+Selected m1 for the repeat run. The offline Minigolfo launch plan is in artifacts/runpod/launch_winner.sh.
