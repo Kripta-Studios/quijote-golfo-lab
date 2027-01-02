@@ -417,7 +417,10 @@ def main(argv: list[str] | None = None) -> None:
                 )
         return
     if not drive.is_dir():
-        parser.error("Mount Drive and create the persistent workspace first")
+        if drive.parent.is_dir():
+            drive.mkdir(parents=True, exist_ok=True)
+        else:
+            parser.error("Mount Drive before launching")
     summary = out / "resumen.json"
     if not summary.is_file():
         prepare(rung, root, drive, "--resume" in cmd)
