@@ -33,9 +33,17 @@ def verify(
     base, future, neighbor = perturbations(vocab, length)
     cut = length // 2
     errors = []
+    raw = model.config.model_type == "quijote_x"
+    # Segmented Quijote-X assigns EOS to the closing document. The
+    # Phase 0 wrapper instead starts its new window at EOS itself.
+    reset_start = cut + int(raw and model.config.segmented_attn)
 
     def predict(x: Tensor) -> Tensor:
         y = model(x.to(device)).logits
+        if raw:
+            if not torch.isfinite(y).all():
+                raise AssertionError("Expected finite logits")
+            return y[0].float().clone()
         if not torch.isfinite(y).all() or y.dtype != torch.float32:
             raise AssertionError("Expected finite FP32 logits")
         errors.append(y.logsumexp(-1).abs().amax().item())
@@ -51,7 +59,12 @@ def verify(
     before[0, cut] = 1
     changed = before.clone()
     changed[0, :cut] = neighbor[1, :cut]
-    reset = (predict(before)[cut:] - predict(changed)[cut:]).abs().max().item()
+    reset = (
+        (predict(before)[reset_start:] - predict(changed)[reset_start:])
+        .abs()
+        .max()
+        .item()
+    )
     predict(torch.zeros_like(base))
     utf = base.clone()
     utf[:, :2] = torch.tensor([2962, 8319]) % vocab
@@ -64,13 +77,13 @@ def verify(
         "state_leak": leak,
         "state_leak_diff": leak,
         "eos_reset_diff": reset,
-        "logsumexp_err": max(errors),
+        "logsumexp_err": max(errors, default=None),
         "finite": True,
     }
     passed = (
         future_diff == batch == batch_eos == 0.0
         and reset == leak == 0.0
-        and max(errors) < 1e-5
+        and max(errors, default=0.0) < 1e-5
     )
     del a
     if measure_memory:

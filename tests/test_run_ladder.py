@@ -66,14 +66,14 @@ def test_dry_run_needs_no_data_or_gpu(tmp_path, capsys, rung):
             < plan["growth_row"]
             < plan["checkpoints"]["ck_025"]["rows"]
         )
-    assert len(plan["shards"]) == (4 if rung == "golfo" else 1)
+    assert len(plan["shards"]) == (4 if rung.startswith("golfo") else 1)
     assert plan["train_rows"] == (
         2_000_000
-        if rung == "golfo"
+        if rung.startswith("golfo")
         else 100_000
         if rung.startswith(("p100k", "p30m"))
         else 27300
-        if rung == "p50m_win_ep2"
+        if rung.startswith("p50m_")
         else 500_000
     )
     assert not out.exists()

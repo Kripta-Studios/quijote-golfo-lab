@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 
 class Rung(StrEnum):
+    MINI_V2_SOTA = "mini_v2_sota"
+    GOLFO_V2_SOTA = "golfo_v2_sota"
+    P50M_V2_SOTA_EP2 = "p50m_v2_sota_ep2"
     P30M_V2_SOTA = "p30m_v2_sota"
     P30M_V2_SOTA_M2 = "p30m_v2_sota_m2"
     P30M_V2_SOTA_UPLOOP = "p30m_v2_sota_uploop"
@@ -40,6 +43,14 @@ class Rung(StrEnum):
     M3 = "m3"
     M4 = "m4"
     GOLFO = "golfo"
+
+
+# audit_phase(config, length=1000, seed=101), CPU math SDPA.
+# (parameters, target_six_nd_per_token, all_real_fcm_per_token)
+FULL_V2_AUDITS = {
+    Rung.MINI_V2_SOTA: (1_685_295_939, 286_119_115.2, 328_600_743.936),
+    Rung.GOLFO_V2_SOTA: (6_545_469_043, 490_181_160.0, 555_368_878.08),
+}
 
 
 RUNGS = tuple(r.value for r in Rung)
@@ -68,30 +79,33 @@ class Recipe:
 
     @property
     def v2(self) -> bool:
-        return self.rung.startswith("p30m_v2_sota")
+        return "v2_sota" in self.rung
 
     @property
     def track(self) -> str:
-        return "golfo" if self.rung == Rung.GOLFO else "mini"
+        return "golfo" if self.rung in (Rung.GOLFO, Rung.GOLFO_V2_SOTA) else "mini"
 
     def models(self) -> tuple[QuijoteXConfig, QuijoteXConfig | None]:
         from quijote_x import QuijoteXConfig as Q
 
+        features = (
+            {
+                "use_attn_sink": True,
+                "partial_rotary_factor": 0.5,
+                "rope_theta_swa": 4000.0,
+                "clb_mode": "mhc_lite",
+                "moe_affinity": "sqrt_softplus",
+                "hash_route_layers": 1,
+                "engram_v2": True,
+                "segmented_attn": True,
+            }
+            if self.v2
+            else {}
+        )
+        if self.rung in FULL_V2_AUDITS:
+            preset = Q.golfo_final if self.track == "golfo" else Q.mini_uniform_18l
+            return preset(**features), None
         if self.local:
-            features = (
-                {
-                    "use_attn_sink": True,
-                    "partial_rotary_factor": 0.5,
-                    "rope_theta_swa": 4000.0,
-                    "clb_mode": "mhc_lite",
-                    "moe_affinity": "sqrt_softplus",
-                    "hash_route_layers": 1,
-                    "engram_v2": True,
-                    "segmented_attn": True,
-                }
-                if self.v2
-                else {}
-            )
             if self.uploop:
                 return Q.proxy_phase_a_12l(**features), Q.proxy_final_20l(**features)
             return Q.proxy_p100k(
@@ -108,6 +122,20 @@ class Recipe:
     def training(self, microbatch: int, seed: int) -> tuple[Config, int]:
         from train.planning import config_from_audit
 
+        upgrades = (
+            {
+                "bias_freeze_u": 0.92,
+                "engram_wd_zero": True,
+                "chorus_lr_mult": 3.0,
+                "max_emb_row_norm": 3.0,
+                "wd_lr_squared": True,
+                "fast_ema": True,
+                "log_num_zeros": True,
+                "ep2_mem_dropout": 0.18 if self.ep2_dropout else 0.0,
+            }
+            if self.v2
+            else {}
+        )
         if self.local:
             import torch
 
@@ -115,7 +143,7 @@ class Recipe:
             from train.flops import Profile
             from train.planning import Config, Costs
 
-            final_run = self.rung == Rung.P50M_WIN_EP2
+            final_run = self.rung.startswith("p50m_")
 
             def price(config: QuijoteXConfig) -> tuple[int, Costs, int]:
                 with torch.device("meta"):
@@ -123,9 +151,11 @@ class Recipe:
                 p = Profile.from_model(model, 1000)
                 # The fixed-token repeat run projects 85% real routes. The
                 # live counter enforces its hard cap independently.
-                base = (
-                    p.fixed + p.pair * p.max_pairs * (85 if final_run else 100) // 100
-                )
+                pairs = p.max_pairs
+                if final_run:
+                    hashed = config.hash_route_layers * config.moe_top_k * 1000
+                    pairs = hashed + (pairs - hashed) * 85 // 100
+                base = p.fixed + p.pair * pairs
                 costs = Costs(
                     base,
                     base // 60 if self.htss else 0,
@@ -150,15 +180,9 @@ class Recipe:
                 batch_size=48,
                 htss=self.htss,
                 cpl=self.cpl,
-                anti_mem=final_run,
-                bias_freeze_u=0.92 if self.v2 else 0.95,
-                engram_wd_zero=self.v2,
-                chorus_lr_mult=3.0 if self.v2 else 1.0,
-                max_emb_row_norm=3.0 if self.v2 else None,
-                wd_lr_squared=self.v2,
-                fast_ema=self.v2,
-                log_num_zeros=self.v2,
-                ep2_dropout=final_run,
+                anti_mem=self.rung == Rung.P50M_WIN_EP2,
+                ep2_dropout=self.ep2_dropout,
+                **upgrades,
                 rung=self.rung.value,
             ), count
         if self.uploop:
@@ -174,7 +198,9 @@ class Recipe:
             # The audit forces math SDPA and ungrouped experts. CUDA training
             # uses grouped dispatch. Price every route as a real expert.
             # Fields: parameters, target_six_nd_per_token, all_real_fcm_per_token.
-            if self.total_rows:
+            if self.rung in FULL_V2_AUDITS:
+                count, six_nd, price = FULL_V2_AUDITS[self.rung]
+            elif self.total_rows:
                 count, six_nd, price = 742_305_822, 285_701_299.2, 328_132_263.936
             elif self.rung == Rung.M0:
                 count, six_nd, price = 446_196_686, 270_709_555.2, 312_329_895.936
@@ -182,7 +208,7 @@ class Recipe:
                 count, six_nd, price = 1_623_371_806, 287_274_163.2, 329_705_127.936
             report = {
                 "context": 1000,
-                "mini": {
+                self.track: {
                     "phase_b": {
                         "parameters": count,
                         "target_six_nd_per_token": six_nd,
@@ -207,20 +233,27 @@ class Recipe:
             cpl=self.cpl,
             anti_mem=self.distalign,
             ep2_dropout=self.ep2_dropout,
+            **upgrades,
         ), count
 
 
 def recipe(rung: Rung, *, parent: str | None = None, growth: bool = False) -> Recipe:
     """Proxy interventions never load tables or statistics fitted on the validation rows."""
-    if rung.startswith("p30m_v2_sota"):
+    if "v2_sota" in rung:
+        repeat = rung == Rung.P50M_V2_SOTA_EP2
+        rows = {
+            Rung.MINI_V2_SOTA: 500_000,
+            Rung.GOLFO_V2_SOTA: 2_000_000,
+            Rung.P50M_V2_SOTA_EP2: 27_300,
+        }
         return Recipe(
             rung,
-            100000,
-            None,
+            rows.get(rung, 100_000),
+            50_000 if repeat else None,
             bpe=False,
             htss=rung == Rung.P30M_V2_SOTA_M2,
             cpl=False,
-            ep2_dropout=False,
+            ep2_dropout=rung in rows,
             ppmi=True,
             fm=False,
             distalign=False,
@@ -341,7 +374,7 @@ class Inputs:
                     and (folder / relative).is_file()
                 ):
                     ppmi = folder / relative
-        golfo = spec.rung == Rung.GOLFO
+        golfo = spec.track == "golfo"
         name = "golfo_2m_distalign.npz" if golfo else "minigolfo_500k_distalign.npz"
         if spec.local:
             name = "proxy_100k_distalign.npz"
@@ -455,7 +488,7 @@ def main(argv: list[str] | None = None) -> None:
         help="CervantesLab directory with datos, artifacts and parametro-golfo",
     )
     parser.add_argument("--seed", type=int, default=101)
-    parser.add_argument("--microbatch", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--microbatch", type=int, choices=range(1, 17), default=1)
     parser.add_argument(
         "--max-steps",
         type=int,
@@ -475,6 +508,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--growth", action="store_true")
     parser.add_argument("--winning-parent", choices=("m0", "m1", "m2", "m3"))
     args = parser.parse_args(argv)
+    if args.microbatch > 8 and args.rung not in FULL_V2_AUDITS:
+        parser.error("Microbatches above 8 require a full v2 SOTA rung")
     if args.max_steps is not None and args.max_steps < 1:
         parser.error("--max-steps must be positive")
     from quijote_x.gpu_lock import find_lab_root
@@ -531,6 +566,9 @@ def main(argv: list[str] | None = None) -> None:
             "max_steps": args.max_steps,
             "training": asdict(cfg),
             "planned_rows": planned_rows,
+            "planned_steps": len(steps),
+            "planned_flops": steps[-1].end,
+            "epochs": planned_rows / spec.train_rows,
             "filas_repetidas": max(0, planned_rows - spec.train_rows),
             "growth_row": planned_rows // 4 if spec.uploop else None,
             "checkpoints": cuts,
