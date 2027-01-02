@@ -378,9 +378,15 @@ class Trainer:
                 or torch.cuda.get_device_properties(self.device).total_memory
                 < 24 * 1024**3
             )
-        self.schedule = WSDSCooldownSoupAndEMA(
-            config.golfo, cpu_offload=offload, fast_ema=config.fast_ema
+        ema_offload = offload or (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_properties(self.device).total_memory
+            < 60 * 1024**3
         )
+        self.schedule = WSDSCooldownSoupAndEMA(
+            config.golfo, cpu_offload=ema_offload, fast_ema=config.fast_ema
+        )
+        self._cpu_momentum = offload
         self.opts = self._optimizers()
         self.profile = None
         if isinstance(getattr(model, "config", None), QuijoteXConfig):
@@ -389,6 +395,9 @@ class Trainer:
             else:
                 model.gradient_checkpointing_disable()
             self.profile = Profile.from_model(model, config.length)
+            if config.compile_attn and self.device.type == "cuda":
+                for layer in model.layers:
+                    layer.attention.attend = torch.compile(layer.attention.attend)
         self.dashboard = Dashboard()
         self.guard = SpikeGuard()
         self.index = self.measured = self.phase_a_measured = self.kd_flops = (
@@ -406,7 +415,7 @@ class Trainer:
             len(self.steps),
             self.config.golfo,
             inserted=inserted,
-            cpu_momentum=self.schedule.cpu_offload,
+            cpu_momentum=self._cpu_momentum,
             soap_freq=self.config.soap_freq,
             wd_lr_squared=self.config.wd_lr_squared,
             max_emb_row_norm=self.config.max_emb_row_norm,
@@ -499,6 +508,7 @@ class Trainer:
         # Save cadence and memory placement can change between Colab sessions.
         saved_cfg = dict(state["config"])
         saved_cfg.setdefault("final_soup", True)
+        saved_cfg.setdefault("compile_attn", False)
         saved = Config(**saved_cfg)
         cfg = self.config
         if cfg.rung in ("mini_v2_sota", "golfo_v2_sota"):
@@ -507,6 +517,8 @@ class Trainer:
                 cpu_offload=cfg.cpu_offload,
                 grad_ckpt=cfg.grad_ckpt,
                 microbatch=cfg.microbatch,
+                compile_attn=cfg.compile_attn,
+                soap_freq=cfg.soap_freq,
             )
         if asdict(replace(saved, save_every_seconds=cfg.save_every_seconds)) != asdict(
             cfg
@@ -955,6 +967,7 @@ def runtime_options(parser: argparse.ArgumentParser) -> None:
         "final-soup",
         "fast-ema",
         "conf-reweight",
+        "compile-attn",
     ):
         parser.add_argument("--" + name, action=argparse.BooleanOptionalAction)
 
@@ -987,6 +1000,9 @@ def runtime_config(cfg: Config, args: argparse.Namespace) -> Config:
         lexical_blanking=cfg.lexical_blanking
         if args.lexical_blanking is None
         else args.lexical_blanking,
+        compile_attn=cfg.compile_attn
+        if args.compile_attn is None
+        else args.compile_attn,
     )
 
 

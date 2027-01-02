@@ -35,9 +35,10 @@ class Experts(nn.Module):
         for weight in self.parameters():
             nn.init.normal_(weight, std=weight.size(-1) ** -0.5)
 
-    def _tiled(self, x: Tensor, counts: Tensor, experts: Tensor) -> Tensor:
+    def _tiled(
+        self, x: Tensor, counts: Tensor, experts: Tensor, *, tile: int = 64
+    ) -> Tensor:
         # A fixed GEMM row count keeps eval reductions independent of other tokens' routes.
-        tile = 64
         blocks = (counts + tile - 1) // tile
         ids = torch.arange(len(counts), device=x.device).repeat_interleave(blocks)
         padding = blocks * tile - counts
@@ -45,28 +46,33 @@ class Experts(nn.Module):
         pos = torch.arange(len(x), device=x.device) + offsets[experts]
         rows = x.new_zeros(len(ids) * tile, x.size(1)).index_copy_(0, pos, x)
         rows = rows.view(len(ids), tile, -1)
-        gate = torch.bmm(self.W_gate.index_select(0, ids), rows.mT)
-        up = torch.bmm(self.W_up.index_select(0, ids), rows.mT)
-        y = torch.bmm(self.W_down.index_select(0, ids), F.silu(gate) * up).mT
+        w_gate = self.W_gate.to(x.dtype)
+        w_up = self.W_up.to(x.dtype)
+        w_down = self.W_down.to(x.dtype)
+        gate = torch.bmm(w_gate.index_select(0, ids), rows.mT)
+        up = torch.bmm(w_up.index_select(0, ids), rows.mT)
+        y = torch.bmm(w_down.index_select(0, ids), F.silu(gate) * up).mT
         return y.flatten(0, 1).index_select(0, pos)
 
     def forward(
         self, x: Tensor, counts: Tensor, experts: Tensor, grouped: bool
     ) -> Tensor:
         if not self.training:
-            return self._tiled(x, counts, experts)
-        if (
-            grouped
-            and x.is_cuda
-            and x.dtype == torch.bfloat16
-            and hasattr(F, "grouped_mm")
-        ):
-            offsets = counts.cumsum(0, dtype=torch.int32)
-            gate = F.grouped_mm(x, self.W_gate.to(x.dtype).mT, offs=offsets)
-            up = F.grouped_mm(x, self.W_up.to(x.dtype).mT, offs=offsets)
-            return F.grouped_mm(
-                F.silu(gate) * up, self.W_down.to(x.dtype).mT, offs=offsets
-            )
+            return self._tiled(x, counts, experts, tile=64)
+        if grouped and x.is_cuda and x.dtype == torch.bfloat16:
+            # PyTorch's F.grouped_mm hits fast CUTLASS kernels on Hopper/Blackwell (sm_90+),
+            # whereas Ampere/Ada (sm_80/89) is ~8x faster using batched cuBLAS GEMMs (_tiled).
+            if (
+                hasattr(F, "grouped_mm")
+                and torch.cuda.get_device_capability(x.device)[0] >= 9
+            ):
+                offsets = counts.cumsum(0, dtype=torch.int32)
+                gate = F.grouped_mm(x, self.W_gate.to(x.dtype).mT, offs=offsets)
+                up = F.grouped_mm(x, self.W_up.to(x.dtype).mT, offs=offsets)
+                return F.grouped_mm(
+                    F.silu(gate) * up, self.W_down.to(x.dtype).mT, offs=offsets
+                )
+            return self._tiled(x, counts, experts, tile=128)
         parts = x.split(counts.tolist())
         outputs = []
         for rows, gate, up, down in zip(
@@ -249,8 +255,8 @@ class _BagWeightGradient(torch.autograd.Function):
     def backward(ctx, grad: Tensor) -> tuple[Tensor, Tensor, None, None]:
         values, indices = ctx.saved_tensors
         dw = grad.new_empty(indices.shape)
-        for start in range(0, len(indices), 512):
-            part = slice(start, start + 512)
+        for start in range(0, len(indices), 4096):
+            part = slice(start, start + 4096)
             rows = values.index_select(0, indices[part].flatten())
             dots = (
                 rows.view(*indices[part].shape, -1).float() * grad[part, None].float()

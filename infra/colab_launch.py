@@ -33,7 +33,7 @@ def profile(vram_gb: float) -> Hardware:
     if vram_gb >= 80:
         return Hardware(16, False, False)
     if vram_gb >= 38:
-        return Hardware(8, False, True)
+        return Hardware(8, False, False)
     if vram_gb >= 22:
         return Hardware(4, True, True)
     raise ValueError("Select an L4, A100 or G4 runtime with at least 22 GB")
@@ -81,6 +81,9 @@ def train_command(
         str(out),
         "--microbatch",
         str(hw.microbatch),
+        "--soap-freq",
+        "20",
+        "--compile-attn",
         "--save-every-seconds",
         str(save_every_seconds),
         "--cpu-offload" if hw.cpu_offload else "--no-cpu-offload",

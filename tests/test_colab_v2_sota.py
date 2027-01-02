@@ -227,9 +227,9 @@ def test_timed_save_resume_and_exports(tmp_path, monkeypatch):
     [
         (96, 16, False, False),
         (80, 16, False, False),
-        (79.9, 8, False, True),
-        (40, 8, False, True),
-        (38, 8, False, True),
+        (79.9, 8, False, False),
+        (40, 8, False, False),
+        (38, 8, False, False),
         (24, 4, True, True),
         (22, 4, True, True),
     ],
