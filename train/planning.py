@@ -53,6 +53,7 @@ class Config:
     vram_fraction: float | None = None
     cpu_offload: bool | None = None
     flop_audit_every: int = 0
+    final_soup: bool = True
 
     @property
     def limit(self) -> int:

@@ -248,3 +248,21 @@ def test_official_verifier_keeps_checkpoint_read_only(tmp_path, monkeypatch) -> 
     assert len(calls) == 1
     assert config.read_text() == '{ "bos_token": "<bos>" }'
     assert json.loads((final / "official.json").read_text())["elements"] == 100
+
+
+@pytest.mark.parametrize(
+    "final, expected_epoch, expected_soup",
+    [(1.4, True, False), (1.3, True, True), (1.6, False, False)],
+)
+def test_repeat_gate_and_offline_plan(
+    final: float, expected_epoch: bool, expected_soup: bool
+) -> None:
+    from train.local_campaign import repeat_checks, winner_script
+
+    checks = repeat_checks({"ck_075": 1.5, "pre_soup": 1.4, "ck_100": final})
+    assert checks == {"epoch_improved": expected_epoch, "soup_improved": expected_soup}
+    result = {"winner": "m1", "parent": "m2", "drop_cpl": True, "evidence": checks}
+    script = winner_script(result)
+    assert "--rung m1" in script and "--winning-parent m1" in script
+    assert ("--no-final-soup" in script) == (not expected_soup)
+    assert "--no-cpl" not in script

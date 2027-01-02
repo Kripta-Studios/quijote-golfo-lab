@@ -119,6 +119,31 @@ def decisions(
     }
 
 
+def repeat_checks(cuts: dict[str, float]) -> dict[str, bool]:
+    return {
+        "epoch_improved": cuts["ck_100"] < cuts["ck_075"],
+        "soup_improved": cuts["ck_100"] < cuts["pre_soup"],
+    }
+
+
+def winner_script(results: Record) -> str:
+    """Lock the offline recipe using only the local validation decisions."""
+    from infra.runpod_launch import plan
+
+    winner = results["winner"]
+    parent = results["parent"] if winner == "m4" else winner
+    flags = ["--winning-parent", parent, "--anti-mem", "--ep2-dropout"]
+    if results["drop_cpl"] and parent == "m3":
+        flags.append("--no-cpl")
+    if results["evidence"].get("soup_improved") is False:
+        flags.append("--no-final-soup")
+    command = '--out "$out"'
+    script = plan(rung=winner)
+    if script.count(command) != 1:
+        raise ValueError("Unexpected launch command")
+    return script.replace(command, command + " " + " ".join(flags))
+
+
 def official(root: Path) -> None:
     base = root / "artifacts/train"
     final = base / ARMS[-1]
@@ -199,7 +224,7 @@ def report(root: Path, smoke: Path) -> None:
         "",
         (
             "The original run skipped steps 384–421 consecutively. Its last saved state was step 337, "
-            "loss 5.979159, one skip. It remains in p30m_arm2_m1 and is excluded from selection. "
+            "loss 5.979159, one skip. The logs remain in p30m_arm2_m1. The run is excluded from selection. "
             "M1 v2 and v3 both restart at row zero with seed 101. The original M0 predates the optimizer fixes, "
             "so G2 measures the combined effect of the optimizer and architecture changes."
         ),
@@ -325,6 +350,20 @@ def report(root: Path, smoke: Path) -> None:
             ]
         )
     results["evidence"].update(m1_evidence)
+    if len(scores) == len(ARMS):
+        final = base / ARMS[-1]
+        cut_scores = {
+            key: read(final / key / "val_rows.json")
+            for key in ("ck_050", "ck_075", "pre_soup", "ck_100")
+        }
+        cuts = {key: s["weighted"] for key, s in cut_scores.items()}
+        for key in ("ck_075", "pre_soup"):
+            comparisons[f"ck_100 vs {key}"] = paired(
+                cut_scores["ck_100"]["documents"], cut_scores[key]["documents"]
+            )
+        checks = repeat_checks(cuts)
+        results["evidence"].update(cuts=cuts, **checks)
+        results["gates"]["G7"] = all(checks.values())
     lines += [
         "",
         "Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.",
@@ -378,19 +417,45 @@ def report(root: Path, smoke: Path) -> None:
             "M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed or its gradient cosine fell below −0.05. G3 alone cannot isolate CPL from HTSS.",
             "",
         ]
-    if len(scores) == 7:
-        final = base / ARMS[-1]
-        cuts = {
-            k: read(final / k / "val_rows.json")["weighted"]
-            for k in ("ck_050", "ck_075", "ck_100", "pre_soup")
-        }
-        results["evidence"]["cuts"] = cuts
-        results["gates"]["G7"] = cuts["ck_100"] < min(cuts["ck_075"], cuts["pre_soup"])
+    if len(scores) >= 5:
+        wiki, gazette, eu = results["evidence"]["wiki_gazette_eu"]
+        changes = f"M3 versus M2 changed Wiki by {wiki * 1000:+.2f}, Gazette by {gazette * 1000:+.2f} and EU by {eu * 1000:+.2f} mBPB."
+        if results["drop_cpl"]:
+            changes += (
+                " This comparison also changes the auxiliary loss because M3 drops CPL."
+            )
+        lines += [changes, ""]
+    if len(scores) >= 6:
+        parent = results["parent"].upper()
+        delta = comparisons[f"M4 vs {parent}"]["delta"]
+        lines += [
+            (
+                f"M4 inherited {parent}. Growth produced a maximum logit difference of {results['evidence']['growth_diff']:.6g}. "
+                f"The adjacent loss change was {spike:+.5f} nats. The validation delta against {parent} was {1000 * delta:+.4f} mBPB."
+            ),
+            "",
+        ]
+    if len(scores) == len(ARMS):
+        lines += [
+            "### Epoch two and final averaging",
+            "",
+            "| Export | Weighted BPB |",
+            "|---|---:|",
+            *[f"| {k} | {v:.7f} |" for k, v in cuts.items()],
+            "",
+            (
+                f"The change from ck_075 to ck_100 was {1000 * (cuts['ck_100'] - cuts['ck_075']):+.4f} mBPB. "
+                f"Final averaging alone changed BPB by {1000 * (cuts['ck_100'] - cuts['pre_soup']):+.4f} mBPB. "
+                "This run tests the epoch-two trajectory. It cannot isolate AntiMem or dropout without a matched control."
+            ),
+            "",
+        ]
         if (final / "official.json").exists():
             results["verification"] = read(final / "official.json")
-            lines.append(
-                "Official read-only result and verifier count are recorded below."
-            )
+            lines += [
+                "The official evaluation used only ck_100 after selection. The verifier count and scores appear below.",
+                "",
+            ]
     for key, label in zip(
         ("G1", "G2", "G3", "G4", "G5", "G7"),
         (
@@ -412,20 +477,17 @@ def report(root: Path, smoke: Path) -> None:
         "",
         "G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum logged EU ESS. G5 compares adjacent losses across growth and BPB against the selected parent.",
         "",
+        "<details><summary>Gate measurements and verification</summary>",
+        "",
         "~~~json",
         json.dumps(results, indent=2, ensure_ascii=False, allow_nan=False),
         "~~~",
+        "",
+        "</details>",
     ]
     if results["winner"]:
-        from infra.runpod_launch import plan
-
         winner = results["winner"]
-        parent = results["parent"] if winner == "m4" else winner
-        without_cpl = " --no-cpl" if results["drop_cpl"] and parent == "m3" else ""
-        script = plan(rung=winner).replace(
-            '--out "$out"',
-            f'--out "$out" --winning-parent {parent}{without_cpl} --anti-mem --ep2-dropout',
-        )
+        script = winner_script(results)
         package = root / "artifacts/runpod"
         (package / "launch_winner.sh").write_bytes(script.encode())
         manifest = package / "volume-mini.txt"
@@ -437,6 +499,11 @@ def report(root: Path, smoke: Path) -> None:
             "",
             f"Selected {winner} for the repeat run. The offline Minigolfo launch plan is in artifacts/runpod/launch_winner.sh.",
         ]
+        if results["evidence"].get("soup_improved") is False:
+            lines += [
+                "",
+                "The offline plan sets --no-final-soup to retain the final model before averaging. It preserves the EMA teacher and epoch-two settings. No pod was rented.",
+            ]
     results["pairs"] = comparisons
     (base / "session7.json").write_text(json.dumps(results, indent=2, allow_nan=False))
     Path("SESSION7_REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

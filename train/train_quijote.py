@@ -459,6 +459,7 @@ class Trainer:
         state = torch.load(
             self.output / "resume.pt", map_location="cpu", weights_only=True
         )
+        state["config"].setdefault("final_soup", True)
         if state["config"] != asdict(self.config):
             raise ValueError("Incompatible training configuration")
         self.growth_diff = state["growth_diff"]
@@ -738,9 +739,10 @@ class Trainer:
             progress = step.end / self.steps[-1].end
             self.schedule.update(self.net.model, progress)
             if step.cut == 100:
-                if cfg.rung == "p50m_win_ep2":
+                if cfg.rung == "p50m_win_ep2" and cfg.final_soup:
                     export(self.net.model, self.output / "pre_soup", self.tokenizer)
-                self.schedule.apply_soup(self.net.model)
+                if cfg.final_soup:
+                    self.schedule.apply_soup(self.net.model)
                 if cfg.rung.startswith(("p30m_", "p50m_")):
                     # Only the terminal checkpoint has consumed both FP32 banks.
                     # Retain model, optimizer and counters for post-run forensics.
@@ -875,7 +877,7 @@ def runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--soap-freq", type=int, default=10)
     parser.add_argument("--flop-audit-every", type=int, default=0)
     parser.add_argument("--vram-fraction", type=float)
-    for name in ("cpu-offload", "anti-mem", "ep2-dropout"):
+    for name in ("cpu-offload", "anti-mem", "ep2-dropout", "final-soup"):
         parser.add_argument("--" + name, action=argparse.BooleanOptionalAction)
 
 
@@ -893,6 +895,7 @@ def runtime_config(cfg: Config, args: argparse.Namespace) -> Config:
         flop_audit_every=args.flop_audit_every,
         vram_fraction=args.vram_fraction,
         cpu_offload=args.cpu_offload,
+        final_soup=cfg.final_soup if args.final_soup is None else args.final_soup,
         anti_mem=cfg.anti_mem if args.anti_mem is None else args.anti_mem,
         ep2_dropout=cfg.ep2_dropout if args.ep2_dropout is None else args.ep2_dropout,
     )
