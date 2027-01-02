@@ -42,6 +42,7 @@ Rows 490000–491999, 1000 targets each. ByteLevel payload bytes exclude BOS and
 | M2 | 29308000 | 9839592821190000 | 9370766304120320 | 2616.71 | 9.0807 | 1.4725902 | 1.4013077 | 0 |
 | M3 | 29488000 | 9839009474962900 | 9350786785738752 | 2492.60 | 9.3114 | 1.5109804 | 1.4485091 | 0 |
 | M4 | 29420000 | 9839505656178300 | 9335970650098688 | 2723.62 | 9.9111 | 1.4815924 | 1.4091110 | 0 |
+| Winner Ep2 | 50000000 | 15920640093061200 | 15869045099593728 | 2496.73 | 9.1310 | 1.3865492 | 1.3203994 | 0 |
 
 Logical FLOPs exclude checkpoint replay. The dense charge is 6ND. The proxy plan reserves all-real routes and auxiliary costs. The 50M plan projects 85% real routes.
 
@@ -66,6 +67,12 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M4 vs M1 v3 | 33.9703 | [32.2589, 35.7405] | 1.0000 | 32.9113 |
 | M4 vs M2 | 9.0022 | [8.3003, 9.7043] | 1.0000 | 8.8380 |
 | M4 vs M3 | -29.3880 | [-31.0751, -27.6697] | 0.0000 | -30.1599 |
+| Winner Ep2 vs Dense | -1183.1622 | [-1195.3145, -1171.4015] | 0.0000 | -1182.9775 |
+| Winner Ep2 vs M0 | -372.7552 | [-381.5922, -364.9796] | 0.0000 | -366.1879 |
+| Winner Ep2 vs M1 v3 | -61.0729 | [-62.2574, -59.9301] | 0.0000 | -60.9365 |
+| Winner Ep2 vs M2 | -86.0410 | [-87.8857, -84.2783] | 0.0000 | -85.4676 |
+| Winner Ep2 vs M3 | -124.4312 | [-126.3410, -122.5152] | 0.0000 | -125.0866 |
+| Winner Ep2 vs M4 | -95.0431 | [-97.1841, -92.9860] | 0.0000 | -94.3184 |
 
 ## Validation breakdown
 
@@ -77,6 +84,7 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | M2 | 7988284 | 1.344283 | 1.546619 | 1.521337 | 1.606430 | 1.424557 | 1.302665 | 1.341880 |
 | M3 | 7988284 | 1.398569 | 1.577429 | 1.551320 | 1.629014 | 1.481090 | 1.309740 | 1.378400 |
 | M4 | 7988284 | 1.351152 | 1.559866 | 1.530157 | 1.615635 | 1.431837 | 1.312469 | 1.356471 |
+| Winner Ep2 | 7988284 | 1.267390 | 1.452475 | 1.438102 | 1.507388 | 1.347135 | 1.207235 | 1.245466 |
 
 Gazette has 15 packed rows. Treat this subset as exploratory.
 
@@ -89,7 +97,7 @@ M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed 
 - G3 HTSS + CPL · KILL
 - G4 DistAlign + FM-RHO · KILL
 - G5 UpLoop · KILL
-- G7 AntiMem + soup validation · pending
+- G7 AntiMem + soup validation · KILL
 
 G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum logged EU ESS. G5 compares adjacent losses across growth and BPB against the selected parent.
 
@@ -102,7 +110,8 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "G2": true,
     "G3": false,
     "G4": false,
-    "G5": false
+    "G5": false,
+    "G7": false
   },
   "evidence": {
     "entropy": 0.9827783223943263,
@@ -136,7 +145,13 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "m1_max_soap_cond": 196761.453125,
     "m1_final_dead_experts": 0,
     "m1_final_router_entropy": 0.9973706737363182,
-    "m1_worse_rows": 0
+    "m1_worse_rows": 0,
+    "cuts": {
+      "ck_050": 1.5171133235774117,
+      "ck_075": 1.4628819401665147,
+      "ck_100": 1.3865492289153631,
+      "pre_soup": 1.386319125212554
+    }
   },
   "parent": "m2",
   "winner": "m1"
