@@ -18,12 +18,15 @@ def inspect(
     cpu: bool = False,
     length: int = 1000,
     reference: Path | None = None,
+    prepare: bool = False,
 ) -> dict:
     if importlib.util.find_spec("phase0") is not None:
         raise RuntimeError("Run under python -I without a phase0 installation")
     sys.path.insert(0, str(leaderboard))
     verifier = runpy.run_path(str(leaderboard / "verificar.py"))
     sys.path.pop(0)
+    if prepare:
+        verifier["preparar_modelo"](checkpoint, codigo_revisado=True)
     count = verifier["contar_parametros"](checkpoint)
     model, info = AutoModelForCausalLM.from_pretrained(
         checkpoint,
@@ -31,10 +34,13 @@ def inspect(
         local_files_only=True,
         device_map={"": "cpu" if cpu else "cuda:0"},
         output_loading_info=True,
+        dtype="auto",
     )
     if any(info.values()):
         raise RuntimeError(f"Incomplete load: {info}")
-    if any(t.device.type != "cpu" for t in model.index_store.buffers()):
+    if hasattr(model, "index_store") and any(
+        t.device.type != "cpu" for t in model.index_store.buffers()
+    ):
         raise RuntimeError("Index left CPU")
     if reference is not None:
         probe = torch.load(reference, map_location="cpu", weights_only=True)
@@ -54,6 +60,11 @@ if __name__ == "__main__":
     parser.add_argument("leaderboard", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="Install the official tokenizer in a temporary checkpoint copy",
+    )
     parser.add_argument("--length", type=int, default=1000)
     parser.add_argument("--reference", type=Path)
     args = parser.parse_args()
@@ -63,6 +74,7 @@ if __name__ == "__main__":
         cpu=args.cpu,
         length=args.length,
         reference=args.reference,
+        prepare=args.prepare,
     )
     print(result, flush=True)
     args.output.write_text(json.dumps(result, indent=2))
