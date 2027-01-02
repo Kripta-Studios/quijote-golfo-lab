@@ -20,7 +20,7 @@ CPU preflight used the full-width 1000-token proxies. The streamed forward and b
 
 ## M1 stability intervention
 
-The original run skipped steps 384–421 consecutively. Its last saved state was step 337, loss 5.979159, one skip. It remains in p30m_arm2_m1 and is excluded from selection. M1 v2 and v3 both restart at row zero with seed 101. The original M0 predates the optimizer fixes, so G2 measures the combined effect of the optimizer and architecture changes.
+The original run skipped steps 384–421 consecutively. Its last saved state was step 337, loss 5.979159, one skip. The logs remain in p30m_arm2_m1. The run is excluded from selection. M1 v2 and v3 both restart at row zero with seed 101. The original M0 predates the optimizer fixes, so G2 measures the combined effect of the optimizer and architecture changes.
 
 Ten of 222 SOAP matrices saturated the old condition estimate at 1e12. The tied embedding had RMS 7.028 and its normalized AdEMAMix slow component had RMS 26.48 and maximum magnitude 1352.63. CPU FP32 probes on training rows 15999 and 18303 gave LM-head logit RMS 352.30 and 355.97 versus 0.111 and 0.135 for the bilinear branch. Chorus RMS was 0.019–0.023, layer 2 UltraMem output RMS was 1.89–1.90. RowAdam rates were 0.0015 for Chorus, 0.002 for keys and 0.004 for values. The checkpoint cannot isolate the effect of the later step 382 refresh.
 
@@ -73,6 +73,8 @@ Candidate minus reference, in mBPB. 5000 stratified paired resamples, seed 101. 
 | Winner Ep2 vs M2 | -86.0410 | [-87.8857, -84.2783] | 0.0000 | -85.4676 |
 | Winner Ep2 vs M3 | -124.4312 | [-126.3410, -122.5152] | 0.0000 | -125.0866 |
 | Winner Ep2 vs M4 | -95.0431 | [-97.1841, -92.9860] | 0.0000 | -94.3184 |
+| ck_100 vs ck_075 | -76.3327 | [-77.3867, -75.3101] | 0.0000 | -76.4366 |
+| ck_100 vs pre_soup | 0.2301 | [0.0690, 0.4000] | 0.9966 | 0.1982 |
 
 ## Validation breakdown
 
@@ -92,6 +94,23 @@ Gazette has 15 packed rows. Treat this subset as exploratory.
 
 M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed or its gradient cosine fell below −0.05. G3 alone cannot isolate CPL from HTSS.
 
+M3 versus M2 changed Wiki by +7.08, Gazette by +36.52 and EU by +22.58 mBPB. This comparison also changes the auxiliary loss because M3 drops CPL.
+
+M4 inherited M2. Growth produced a maximum logit difference of 0. The adjacent loss change was -0.09551 nats. The validation delta against M2 was +9.0022 mBPB.
+
+### Epoch two and final averaging
+
+| Export | Weighted BPB |
+|---|---:|
+| ck_050 | 1.5171133 |
+| ck_075 | 1.4628819 |
+| pre_soup | 1.3863191 |
+| ck_100 | 1.3865492 |
+
+The change from ck_075 to ck_100 was -76.3327 mBPB. Final averaging alone changed BPB by +0.2301 mBPB. This run tests the epoch-two trajectory. It cannot isolate AntiMem or dropout without a matched control.
+
+The official evaluation used only ck_100 after selection. The verifier count and scores appear below.
+
 - G1 M0 · GO
 - G2 UltraMem + Chorus · GO
 - G3 HTSS + CPL · KILL
@@ -100,6 +119,8 @@ M3 omits CPL and its weak regularizer because the joint auxiliary arm regressed 
 - G7 AntiMem + soup validation · KILL
 
 G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum logged EU ESS. G5 compares adjacent losses across growth and BPB against the selected parent.
+
+<details><summary>Gate measurements and verification</summary>
 
 ~~~json
 {
@@ -149,13 +170,28 @@ G3 uses mean logged auxiliary cosine. G4 requires all three deltas and minimum l
     "cuts": {
       "ck_050": 1.5171133235774117,
       "ck_075": 1.4628819401665147,
-      "ck_100": 1.3865492289153631,
-      "pre_soup": 1.386319125212554
-    }
+      "pre_soup": 1.386319125212554,
+      "ck_100": 1.3865492289153631
+    },
+    "epoch_improved": true,
+    "soup_improved": false
   },
   "parent": "m2",
-  "winner": "m1"
+  "winner": "m1",
+  "verification": {
+    "elements": 742656348,
+    "official": {
+      "es": 1.2064958628016895,
+      "ca": 1.3692044281509328,
+      "gl": 1.4327879343903092,
+      "eu": 1.5743380981220836
+    }
+  }
 }
 ~~~
 
+</details>
+
 Selected m1 for the repeat run. The offline Minigolfo launch plan is in artifacts/runpod/launch_winner.sh.
+
+The offline plan sets --no-final-soup to retain the final model before averaging. It preserves the EMA teacher and epoch-two settings. No pod was rented.
